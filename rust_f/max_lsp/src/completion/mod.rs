@@ -81,7 +81,7 @@ static TASK_TYPE_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
 });
 
 /// All the defined modal types in Max. They are regarded as Type parameters
-static MODEL_TYPE_NAME_ITMES: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
+static MODEL_TYPE_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
     from_comp_items(vec![
         ("object", "An object model that can hold fields and tasks, and constructed as a value. \
         Objects allow static members, which can be accessed by instances or this object definition directly",
@@ -93,6 +93,24 @@ static MODEL_TYPE_NAME_ITMES: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
         CompletionItemKind::TYPE_PARAMETER),
         ("repr", "A repr model (for representation) that represents a type with the given name.",
         CompletionItemKind::TYPE_PARAMETER)
+    ])
+});
+
+static ATTRIBUTE_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
+    from_comp_items(vec![
+        ("public", "Attributes publicity; The member can be seen and accessed outside the model", CompletionItemKind::KEYWORD),
+        ("private", "Attributes privacy; The member can only be seen and accessed inside the model", CompletionItemKind::KEYWORD),
+        ("protected", "Attributes protection; The member can only be seen and accessed inside the model and it's inheritors", CompletionItemKind::KEYWORD),
+        ("static", "Attributes stasis; A field member holds the same value across all instances of this model. A task member can only be called with \
+        the object definition name, and can only access static members inside the model.", CompletionItemKind::KEYWORD),
+    ])
+});
+
+static DECLARATION_MODIFIER_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
+    from_comp_items(vec![
+        ("monic", "Prevents the value from being transferred", CompletionItemKind::KEYWORD),
+        ("fixed", "Fixes the variable to its initially assigned value. Fixed variables must always be assigned an inital value", CompletionItemKind::KEYWORD),
+        ("open", "Allows the variable to be shadowed", CompletionItemKind::KEYWORD),
     ])
 });
 
@@ -245,7 +263,18 @@ pub fn complete(text: &str, pos: Position, registry: &NativeRegistry) -> Vec<Com
         // function, coroutine, event, native...
         Context::TaskKind => TASK_TYPE_NAME_ITEMS.clone(),
         // object, struct, interface, repr...
-        Context::ModelKind => MODEL_TYPE_NAME_ITMES.clone(),
+        Context::ModelKind => MODEL_TYPE_NAME_ITEMS.clone(),
+        // Inside '#[...]'
+        Context::Attributes => ATTRIBUTE_NAME_ITEMS.clone(),
+        // After `decl` and before the variable name
+        Context::DeclarationModifier(names) => {
+            // There are lots of bindings and cloning here
+            let mod_names = DECLARATION_MODIFIER_NAME_ITEMS.clone();
+            let items: Vec<&CompletionItem> = mod_names.iter().filter(|item| names.contains(&item.label)).collect();
+            let cloned: Vec<CompletionItem> = items.iter().cloned().cloned().collect();
+
+            cloned
+        }
         // keywords, types, global tasks, module names, symbols, yada yada...
         Context::General => GENERAL_NAME_ITEMS.clone(),
         Context::Value(v) => {
