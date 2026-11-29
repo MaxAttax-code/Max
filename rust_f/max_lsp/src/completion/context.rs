@@ -1,5 +1,5 @@
 use max_bytecode::MaxType;
-use max_compiler::ast::{ModelMember, ModelMemberKind};
+use max_compiler::ast::{Attributes, Declaration, FieldMember, ModelMember, ModelMemberKind, ObjectLikeDefinition, TaskMember};
 use max_compiler::{ast::EnumMember, lexer::Lexer};
 use max_compiler::token::{Token, TokenKind as K};
 use max_runtime::natives::{MemberInfo, NativeRegistry, ParamSpec};
@@ -43,6 +43,8 @@ pub enum Context {
     ModelKind,
     Value(ValueTarget),
     General,
+    Attributes,
+    DeclarationModifier(Vec<String>),
     None
 }
 
@@ -59,6 +61,9 @@ then we look at the **last complete token**:
 - `.` leads to a `Member` chain. We walk backwards over `name . name . name`, collecting the
   names, then reverse them. For `a.b.|` the chain is `["a", "b"]`.
 - `as` or `of` gives `TypeName`; `define` gives `TaskKind`; anything else is `General`.
+
+Some special methods are used for complex context-creation, such as `in_attribute_list` for
+detecting when the prefix is alike the attribute syntax (**#\[...\]**)
 
 ## When it returns `None`
 - The lexer fails: most often an **unterminated string**, so the cursor is inside it.
@@ -79,7 +84,18 @@ pub fn context(prefix: &str) -> Context {
     // It would be an identifier since it is not completed to the word it should be
     if end > 0 && tokens[end - 1].kind == K::Identifier { end -= 1 }
 
-    match end.checked_sub(1).map(|i| tokens[i].kind) {
+    /* The following if-statements give more specific contexts */
+
+    if let Some(decl_mods) = declaration_modifier_context(&tokens, end) {
+        return Context::DeclarationModifier(decl_mods);
+    }
+    if in_attribute_list(&tokens[..end]) { return Context::Attributes; }
+
+    /* ----- */
+
+    let mut current: usize = 0;
+
+    match end.checked_sub(1).map(|i| { current = i; tokens[i].kind }) {
         Some(K::Dot) => {
             // Walk backwards over `a.b.c`
             end -= 1;
@@ -112,6 +128,69 @@ pub fn context(prefix: &str) -> Context {
 
         _ => Context::General,
     }
+}
+
+fn declaration_modifier_context(tokens: &[Token], end: usize) -> Option<Vec<String>> {
+    // Nothing if no 'dec'
+    let Some(decl) = tokens[..end].iter().rposition(|token| token.kind == K::Decl) else {
+        return None;
+    };
+
+    // Continues if between 'decl' and the declaration name
+    let existing = &tokens[decl + 1..end];
+    if !existing.iter().all(|token| token.kind == K::Modifier) {
+        return None;
+    }
+
+    // Get the partially completed word left
+    let partial = match tokens.get(end) {
+        Some(token) if token.kind == K::Identifier => token.value.as_str(),
+        None => "",
+        _ => return None,
+    };
+
+    // No modifiers match the partial
+    let modifiers = ["monic", "fixed", "open"];
+    if !partial.is_empty() && !modifiers.iter().any(|name| name.starts_with(partial)) {
+        return None;
+    }
+
+    let has_mutability = existing.iter().any(|token| token.value == "fixed");
+    let has_lifecycle = existing.iter().any(|token| token.value == "open" || token.value == "monic");
+
+    Some(modifiers.iter()
+        .filter(|name| {
+            // Filter out some completions based on if the declaration already
+            // has a modifier of a kind already
+            name.starts_with(partial)
+                && match **name {
+                    "fixed" => !has_mutability,
+                    "monic" | "open" => !has_lifecycle,
+                    _ => false,
+                }
+        })
+        .map(|name| (*name).to_owned())
+        .collect())
+}
+
+fn in_attribute_list(tokens: &[Token]) -> bool {
+    let mut inside = false;
+
+    for (index, token) in tokens.iter().enumerate() {
+        if token.kind == K::Hashtag
+            && tokens.get(index + 1).is_some_and(|next| next.kind == K::LeftBracket)
+        {
+            inside = true;
+        } else if inside && token.kind == K::RightBracket {
+            inside = false;
+        }
+    }
+
+    inside
+}
+
+#[cfg(test)]
+mod context_tests {
 }
 
 /**
@@ -193,11 +272,16 @@ pub fn complete_member(chain: &[String], scope: &Scope, registry: &NativeRegistr
     if let Some(sym) = scope.symbols.iter().rev().find(|s| s.name == chain[0]) {
         let mut ty = sym.ty.clone();
         for segment in &chain[1..] {
-            ty = member_type(&ty, segment, registry, (&scope.enums, &scope.objects));
+            ty = member_type(&ty, segment, registry, (&scope.enums, &scope.objects, &scope.structs));
         }
 
         return match ty {
             MemberTy::Key(key) => registry.members_of(key).iter().map(member_item).collect(),
+            MemberTy::EnumMember(members) =>
+                enum_members(enum_children(&scope.enums, &members).unwrap_or(&Vec::new())),
+            MemberTy::Object(obj_name) => object_like_member_items(&scope.objects, &obj_name, false),
+            MemberTy::Struct(struct_name) => object_like_member_items(&scope.structs, &struct_name, false),
+
             _ => vec![],
         };
     }
@@ -208,8 +292,8 @@ pub fn complete_member(chain: &[String], scope: &Scope, registry: &NativeRegistr
         return items;
     }
 
-    if let Some(object_members) = object_members(&scope.objects, chain) {
-        let items = object_completions(object_members);
+    if let Some(object_definition) = object_members(&scope.objects, chain) {
+        let items = object_like_completions(&object_definition, true);
         return items;
     }
     
@@ -241,78 +325,90 @@ fn enum_members(enum_members: &[EnumMember]) -> Vec<CompletionItem> {
     }).collect()
 }
 
-fn object_completions(object_members: &[ModelMember]) -> Vec<CompletionItem> {
-    object_members.iter().map(|member| {
-        match member {
-            ModelMember::Field(f) => {
-                let detail =
-                    format!("Field '{}'",
-                        f.declaration.name
-                    );
+/// Provides `CompletionItem`s for the given object-like signature.
+/// 
+/// *In Context of an Object called `Player` that is instantiated as `player`*\
+/// Items for the object-like called `name`. Gives (**only**) static members when `statics` is true
+/// (`Player.`), or its instance members otherwise (`player.`). An unknown name gives nothing.
+fn object_like_completions(object: &ObjectLikeDefinition, statics: bool) -> Vec<CompletionItem> {
+    object.members.iter()
+        // Differentiate instances and statics
+        .filter(|m| member_attributes(m).is_static == statics)
+        .map(|m| match m {
+            ModelMember::Field(f) => field_item(f, object.is_struct),
+            ModelMember::Task(t) => task_item(t, object.is_struct),
+        })
+        .collect()
+}
 
-                let mut documentation = f.attributes.markdown();
+/// This calls `object_like_completions` to do the work. This simply first looks up the
+/// definition from the given objects and `name`.
+/// 
+/// This works for both structs and objects. Simply pass in the respective `ObjectLikes`
+/// map into the function, and it will find by the name.
+fn object_like_member_items(objects: &ObjectLikes, name: &str, statics: bool) -> Vec<CompletionItem> {
+    let Some(object) = objects.get(name) else { return vec![] };
+    object_like_completions(object, statics)
+}
 
-                documentation += "\n- **Modifiers**:";
+/// Simply obtains the attributes of a given `ModelMember`
+fn member_attributes(member: &ModelMember) -> Attributes {
+    match member { ModelMember::Field(f) => f.attributes, ModelMember::Task(t) => t.attributes }
+}
 
-                // If there is not modifier found, use 'Modifiers: None'
-                let mut has_modifier = false;
-                if let Some(mutable) = f.declaration.modifiers.mutability {
-                    use max_compiler::ast::Mutability;
-                    let name = match mutable {
-                        Mutability::Fixed => "fixed"
-                    };
-                    documentation += &format!(" {}", name);
-                    has_modifier = true;
-                }
-                if let Some(lifecycle) = f.declaration.modifiers.lifecycle {
-                    use max_compiler::ast::Lifecycle;
-                    let name = match lifecycle {
-                        Lifecycle::Monic => "monic",
-                        Lifecycle::Open => "open"
-                    };
-                    documentation += &format!(" {}", name);
-                    has_modifier = true;
-                }
-                
-                if !has_modifier {
-                    documentation += " None";
-                }
+/// Produces markdown information for the modifiers of the
+/// given declaration. No modifiers outputs **`Modifiers: None`**
+fn modifiers_info(decl: &Declaration) -> String {
+    // If there is not modifier found, use 'Modifiers: None'
+    let mut documentation = String::new();
+    if let Some(mutable) = decl.modifiers.mutability {
+        use max_compiler::ast::Mutability;
+        let name = match mutable {
+            Mutability::Fixed => "fixed"
+        };
+        documentation += &format!(" {}", name);
+    }
+    if let Some(lifecycle) = decl.modifiers.lifecycle {
+        use max_compiler::ast::Lifecycle;
+        let name = match lifecycle {
+            Lifecycle::Monic => "monic",
+            Lifecycle::Open => "open"
+        };
+        documentation += &format!(" {}", name);
+    }
+    
+    if documentation.is_empty() {
+        documentation += " None";
+    };
+    documentation
+}
 
-                CompletionItem {
-                    label: f.to_name(),
-                    detail: Some(detail),
-                    documentation: Some(Documentation::MarkupContent(MarkupContent {
-                        kind: tower_lsp::lsp_types::MarkupKind::Markdown,
-                        value: documentation
-                    })),
-                    kind: Some(CompletionItemKind::FIELD),
-                    ..Default::default()
-                }
-            },
-            ModelMember::Task(t) => {
-                let detail =
-                    format!("Task '{}'",
-                        t.definition.name
-                    );
+fn field_item(f: &FieldMember, is_struct: bool) -> CompletionItem {
+    let attributes = if is_struct { f.attributes.struct_markdown() } else { f.attributes.markdown() };
+    CompletionItem {
+        label: f.to_name(),
+        detail: Some(format!("Field '{}'", f.declaration.name)),
+        kind: Some(CompletionItemKind::FIELD),
+        documentation: Some(Documentation::MarkupContent(MarkupContent {
+            kind: tower_lsp::lsp_types::MarkupKind::Markdown,
+            value: format!("{attributes}\n- **Modifiers**:{}", modifiers_info(&f.declaration)),
+        })),
+        ..Default::default()
+    }
+}
 
-                let mut documentation = t.attributes.markdown();
-
-                // Extra extra detail!
-                documentation += &format!("\n- **Task Kind**: {}", t.definition.kind);
-
-                CompletionItem {
-                    label: t.to_name(),
-                    detail: Some(detail),
-                    kind: Some(CompletionItemKind::METHOD),
-                    documentation: Some(Documentation::MarkupContent(MarkupContent {
-                        kind: tower_lsp::lsp_types::MarkupKind::Markdown,
-                        value: documentation
-                    })),
-                    ..Default::default()
-                }
-            }
-        }
-    }).collect()
+fn task_item(t: &TaskMember, is_struct: bool) -> CompletionItem {
+    let attributes = if is_struct { t.attributes.struct_markdown() } else { t.attributes.markdown() };
+    CompletionItem {
+        label: t.to_name(),
+        detail: Some(format!("Task '{}'", t.definition.name)),
+        kind: Some(CompletionItemKind::FIELD),
+        documentation: Some(Documentation::MarkupContent(MarkupContent {
+            kind: tower_lsp::lsp_types::MarkupKind::Markdown,
+            value: format!("{attributes}\n- **Task-Kind**: {}", t.definition.kind),
+        })),
+        ..Default::default()
+    }
 }
 
 /// One hop along a chain: given the type we're on and a member name, returns the **type that
@@ -348,31 +444,33 @@ fn member_type(ty: &MemberTy, name: &str, registry: &NativeRegistry,
         }
 
         MemberTy::Object(obj_name) => {
-            let members: &Vec<ModelMember> = locals.1.iter()
-                .find(|obj| obj.0 == obj_name)
-                .and_then(|o| Some(&o.1.members))
-                .expect(&format!("No object by the name of '{}' was found", obj_name))
-            ;
+            let Some(object) = locals.1.get(obj_name) else {
+                return MemberTy::Unknown;
+            };
+            object.members.iter().find_map(|mem| match mem {
+                ModelMember::Field(f) if !f.attributes.is_static && f.declaration.name == name
+                    => Some(f.declaration.type_ref.as_ref().map_or(MemberTy::Unknown, |ty| ty_from_ref(&ty.node, locals))),
+                ModelMember::Task(t) if !t.attributes.is_static && t.definition.name == name
+                    => Some(t.definition.return_type.as_ref().map_or(MemberTy::Unknown, |rty| ty_from_ref(&rty.node, locals))),
+                _ => None,
+            }).unwrap_or(MemberTy::Unknown)
+        }
 
-            let member: MemberTy = members.iter().find_map(|mem| {
-                match mem {
-                    ModelMember::Field(field) if field.declaration.name == name
-                        => Some(field.declaration.name.clone()),
-                    ModelMember::Task(task) if task.definition.name == name
-                        => Some(task.definition.name.clone()),
-
-                    _ => None
-                }
-            })
-            // Map the found member name into the MemberTy
-            .map_or(MemberTy::Unknown, MemberTy::Object);
-
-            member
+        MemberTy::Struct(struct_name) => {
+            let Some(r#struct) = locals.2.get(struct_name) else {
+                return MemberTy::Unknown;
+            };
+            r#struct.members.iter().find_map(|mem| match mem {
+                ModelMember::Field(f) if !f.attributes.is_static && f.declaration.name == name
+                    => Some(f.declaration.type_ref.as_ref().map_or(MemberTy::Unknown, |ty| ty_from_ref(&ty.node, locals))),
+                ModelMember::Task(t) if !t.attributes.is_static && t.definition.name == name
+                    => Some(t.definition.return_type.as_ref().map_or(MemberTy::Unknown, |rty| ty_from_ref(&rty.node, locals))),
+                _ => None,
+            }).unwrap_or(MemberTy::Unknown)
         }
 
         _ => MemberTy::Unknown
     }
-    
 }
 
 /// Converts a native member into a completion item.
