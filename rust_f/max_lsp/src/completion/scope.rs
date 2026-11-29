@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use max_compiler::lexer::Lexer;
 use max_compiler::parser::Parser;
-use max_compiler::ast::{EnumMember, Expression, ExpressionKind, ModelDefinition, ModelMember, ObjectLikeDefinition, Statement, StatementKind, TypeRef};
+use max_compiler::ast::{EnumMember, Expression, ExpressionKind, ModelDefinition, ObjectLikeDefinition, Statement, StatementKind, TypeRef};
 
 #[derive(Clone)]
 pub enum MemberTy {
@@ -11,6 +11,7 @@ pub enum MemberTy {
     /// Holds a specific member known from it's path, denoted by the vector of strings that join to form said path
     EnumMember(Vec<String>),
     Object(String),
+    Struct(String),
     Unknown,
 }
 
@@ -27,11 +28,14 @@ pub struct Symbol {
 /// Represents a map of enums/enum members and their respective (sub-)members
 pub type EnumMembs = HashMap<String, Vec<EnumMember>>;
 /// A map of model names and their definitions
-pub type Objects = HashMap<String, ObjectLikeDefinition>;
+pub type ObjectLikes = HashMap<String, ObjectLikeDefinition>;
+// A map of task names and their definitions, *regardless* of their task-type
+// pub type TaskCallables = HashMap<String, TaskDefinition>;
 
 /// Combines the local fields of a `Scope` into one to prevent parameter
-/// overcrowding in functions
-pub type ScopeLocals<'a> = (&'a EnumMembs, &'a Objects);
+/// overcrowding in functions. The first `ObjectLikes` is for objects, whilst
+/// the second is for structs
+pub type ScopeLocals<'a> = (&'a EnumMembs, &'a ObjectLikes, &'a ObjectLikes);
 
 /// What the document defines that completion can see.
 /// Do not confuse this as scopes for variable declaration!
@@ -45,7 +49,9 @@ pub struct Scope {
     pub symbols: Vec<Symbol>,
     /// This file's enums
     pub enums: EnumMembs,
-    pub objects: Objects
+    pub objects: ObjectLikes,
+    /// The structs are seperated from objects to make finding specifics easier
+    pub structs: ObjectLikes
 }
 
 /// A written type annotation (`as string`) to a [`MemberTy`]. Static typing means the
@@ -63,6 +69,8 @@ pub fn ty_from_ref(t: &TypeRef, locals: ScopeLocals) -> MemberTy {
             MemberTy::Enum(name.clone())
         } else if locals.1.contains_key(name) { 
             MemberTy::Object(name.clone())
+        } else if locals.2.contains_key(name) {
+            MemberTy::Struct(name.clone())
         } else { MemberTy::Unknown }
     }
 }
@@ -89,6 +97,7 @@ fn infer(expr: &Expression, known: &[Symbol], locals: ScopeLocals) -> MemberTy {
 
         // `declare b = a` takes a's type, as simple as pi!
         ExpressionKind::Variable(name) => {
+            // A match statement does not really work in this scenario
             if let Some(found_var) = known.iter().rev().find(|s| &s.name == name) {
                 found_var.ty.clone()
             }
@@ -99,6 +108,25 @@ fn infer(expr: &Expression, known: &[Symbol], locals: ScopeLocals) -> MemberTy {
                 MemberTy::Unknown
             }
         },
+
+        ExpressionKind::Callable { callee, .. } => {
+            match &callee.kind {
+                ExpressionKind::MemberAccess { .. } => infer(expr, known, locals),
+                ExpressionKind::Variable(name) => {
+                    // Check for 'em objects and structs
+                    if let Some((obj_name, _)) = locals.1.iter().find(|(o, _)| *o == name) {
+                        MemberTy::Object(obj_name.clone())
+                    }
+                    else if let Some((struct_name, _)) = locals.2.iter().find(|(o, _)| *o == name) {
+                        MemberTy::Struct(struct_name.clone())
+                    }
+                    // Why not the tasks join the fray?
+                    else { MemberTy::Unknown }
+                }
+
+                _ => MemberTy::Unknown
+            }
+        }
 
         ExpressionKind::Comparison { .. } | ExpressionKind::Logical { .. } => MemberTy::Key("BooleanType"),
 
@@ -165,9 +193,9 @@ pub fn enum_children<'a>(enums: &'a EnumMembs, path: &[String]) -> Option<&'a [E
 
 /// Gets the member found at the end of the given path. This utilises `Option`
 /// to more easily handle errors and getting items.
-pub fn object_members<'a>(objects: &'a Objects, path: &[String]) -> Option<&'a [ModelMember]> {
-    let model_members = objects.get(path.first()?)?.members.as_slice();
-    Some(model_members)
+pub fn object_members<'a>(objects: &'a ObjectLikes, path: &[String]) -> Option<&'a ObjectLikeDefinition> {
+    let model_definition = objects.get(path.last()?)?;
+    Some(model_definition)
 }
 
 /// Flattens a given Expression of Member accessing into a vector of strings. A single variable
@@ -274,7 +302,7 @@ fn collect(statements: &[Statement], locals: ScopeLocals, cursor_line: u32, out:
 /// Self Note: *Caching by document version is the obvious
 /// optimisation if this ever feels slow.*
 pub fn build(text: &str, cursor_line: u32) -> Scope {
-    let mut scope = Scope { symbols: Vec::new(), enums: HashMap::new(), objects: HashMap::new() };
+    let mut scope = Scope { symbols: Vec::new(), enums: HashMap::new(), objects: HashMap::new(), structs: HashMap::new() };
 
     // A lexer error anywhere (unterminated string/comment) means no scope for now
     let Ok(tokens) = Lexer::new(text).tokenise() else { return scope };
@@ -285,13 +313,19 @@ pub fn build(text: &str, cursor_line: u32) -> Scope {
             StatementKind::Enum(e) => { scope.enums.insert(e.identifier.clone(), e.members.clone()); }
             StatementKind::Model(m) => {
                 match m {
-                    ModelDefinition::ObjectLike(obj) => { scope.objects.insert(obj.name.node.clone(), obj.clone()); }
+                    ModelDefinition::ObjectLike(obj) => {
+                        if obj.is_struct {
+                            scope.structs.insert(obj.name.node.clone(), obj.clone());
+                        } else {
+                            scope.objects.insert(obj.name.node.clone(), obj.clone());
+                        }
+                    }
                 }
             }
 
             _ => {}
         }
     }
-    collect(&statements, (&scope.enums, &scope.objects), cursor_line, &mut scope.symbols);
+    collect(&statements, (&scope.enums, &scope.objects, &scope.structs), cursor_line, &mut scope.symbols);
     scope
 }
