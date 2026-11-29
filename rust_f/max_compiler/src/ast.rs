@@ -269,6 +269,17 @@ impl Attributes {
         };
         format!("- **Visibility:** {visibility}\n- **Static:** {}", self.is_static)
     }
+
+    /// Markdown list for `documentation`, specific to structs
+    pub fn struct_markdown(&self) -> String {
+        let visibility = match self.visibility {
+            Some(Visibility::Public) => "public",
+            Some(Visibility::Private) => "private",
+            Some(Visibility::Protected) => "protected",
+            None => "public (default)",
+        };
+        format!("- **Visibility:** {visibility}")
+    }
 }
 
 pub trait ModelMemberKind {
