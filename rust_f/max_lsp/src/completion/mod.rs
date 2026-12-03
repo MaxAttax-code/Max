@@ -20,17 +20,17 @@
 //! decision. The scope needs the whole document, because variables are declared on earlier lines,
 //! and it uses the parser's error recovery so one bad statement only costs that statement.
 
-/// Builds a [`CompletionItem`] from a label, an optional detail and a kind.
-/// An empty `detail` becomes `None`, so no blank grey text appears next to the label.
-
-use std::sync::LazyLock;
+use std::{collections::HashSet, sync::LazyLock};
 
 use max_runtime::natives::NativeRegistry;
-use tower_lsp::lsp_types::{CompletionItem, CompletionItemKind, Position};
-use crate::completion::{context::{Context, ValueTarget, complete_member, context, line_prefix}, scope::{MemberTy, Scope}};
+use tower_lsp::lsp_types::{CompletionItem, CompletionItemKind, Documentation, MarkupContent, Position};
+use crate::completion::{context::{Context, ValueTarget, complete_member, context, line_prefix}, scope::{MemberTy, Scope, Symbol}};
 
 mod context;
 mod scope;
+
+/// Represents a Vector of `CompletionItem`s
+pub type Completables = Vec<CompletionItem>;
 
 /// Creates a completion item from the given label, detail and kind ([`CompletionItemKind`]).
 /// If the detail is an empty String after `into()`, it is regarded as None in the `CompletionItem` creation,
@@ -48,8 +48,8 @@ fn create_completion_item(label: impl Into<String>, detail: impl Into<String>, k
 }
 
 /// Creates a vector of `CompletionItem`s using a given vector of (label, detail, kind)
-fn from_comp_items(items: Vec<(impl Into<String>, impl Into<String>, CompletionItemKind)>) -> Vec<CompletionItem> {
-    let mut completion_items: Vec<CompletionItem> = Vec::new();
+fn from_comp_items(items: Vec<(impl Into<String>, impl Into<String>, CompletionItemKind)>) -> Completables {
+    let mut completion_items: Completables = Vec::new();
     for (label, detail, kind) in items {
         completion_items.push(create_completion_item(label, detail, kind));
     }
@@ -59,7 +59,7 @@ fn from_comp_items(items: Vec<(impl Into<String>, impl Into<String>, CompletionI
 /// All the defined types in Max with their label and details are stored here.
 /// The items live in a `LazyLock`, so they're built once on first use and then only cloned per
 /// request. They never change at runtime.
-static TYPE_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
+static TYPE_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|| {
     from_comp_items(vec![
         ("int", "An integer in Max, up to 64-bit and signed", CompletionItemKind::TYPE_PARAMETER),
         ("float", "A float in Max, up to 64-bit and signed", CompletionItemKind::TYPE_PARAMETER),
@@ -71,7 +71,7 @@ static TYPE_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
 });
 
 /// All the defined task types in Max, they are regarded as Type parameters as well
-static TASK_TYPE_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
+static TASK_TYPE_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|| {
     from_comp_items(vec![
         ("function", "A function task that can be called and passed arguments into", CompletionItemKind::TYPE_PARAMETER),
         ("coroutine", "A coroutine task that can be called run, pause, cancel, or terminate on, and can yield values", CompletionItemKind::TYPE_PARAMETER),
@@ -81,7 +81,7 @@ static TASK_TYPE_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
 });
 
 /// All the defined modal types in Max. They are regarded as Type parameters
-static MODEL_TYPE_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
+static MODEL_TYPE_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|| {
     from_comp_items(vec![
         ("object", "An object model that can hold fields and tasks, and constructed as a value. \
         Objects allow static members, which can be accessed by instances or this object definition directly",
@@ -96,7 +96,7 @@ static MODEL_TYPE_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
     ])
 });
 
-static ATTRIBUTE_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
+static ATTRIBUTE_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|| {
     from_comp_items(vec![
         ("public", "Attributes publicity; The member can be seen and accessed outside the model", CompletionItemKind::KEYWORD),
         ("private", "Attributes privacy; The member can only be seen and accessed inside the model", CompletionItemKind::KEYWORD),
@@ -106,7 +106,7 @@ static ATTRIBUTE_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
     ])
 });
 
-static DECLARATION_MODIFIER_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
+static DECLARATION_MODIFIER_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|| {
     from_comp_items(vec![
         ("monic", "Prevents the value from being transferred", CompletionItemKind::KEYWORD),
         ("fixed", "Fixes the variable to its initially assigned value. Fixed variables must always be assigned an inital value", CompletionItemKind::KEYWORD),
@@ -115,7 +115,7 @@ static DECLARATION_MODIFIER_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock
 });
 
 /// All the general items that can appear from a normal completion action
-static GENERAL_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
+static GENERAL_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|| {
     from_comp_items(vec![
         (
             "using",
@@ -238,26 +238,36 @@ static GENERAL_NAME_ITEMS: LazyLock<Vec<CompletionItem>> = LazyLock::new(|| {
 ///
 /// Only the `Member` and `TypeName` arms build a [`scope::Scope`], because lexing and parsing the
 /// whole document is the expensive step and the other arms don't need it.
-pub fn complete(text: &str, pos: Position, registry: &NativeRegistry) -> Vec<CompletionItem> {
+pub fn complete(text: &str, pos: Position, registry: &NativeRegistry) -> Completables {
     let context: Context = context(line_prefix(text, pos));
 
     match context {
         Context::None => vec![],
 
         Context::Member(chain) => {
-            let scope = scope::build(text, pos.line + 1); // LSP is 0-based, spans are 1-based, so we accommodate
+            let scope = scope::build(text, (pos.line + 1, pos.character + 1)); // LSP is 0-based, spans are 1-based, so we accommodate
             complete_member(&chain, &scope, registry)
         }
 
         // int, float, ... plus the file's enum names
         Context::TypeName => {
-            let scope = scope::build(text, pos.line + 1);
+            let scope = scope::build(text, (pos.line + 1, pos.character + 1));
 
-            let items: Vec<CompletionItem> = scope.enums.keys().map(
-                |name| create_completion_item(name, "", CompletionItemKind::ENUM)
-            ).collect();
 
-            let total: Vec<CompletionItem> = TYPE_NAME_ITEMS.iter().cloned().chain(items).collect();
+            let (enums, objects, structs): (Completables, Completables, Completables) = (
+                scope.enums.keys().map(
+                    |enum_name| create_completion_item(enum_name, "", CompletionItemKind::ENUM)
+                ).collect(),
+                scope.objects.keys().map(
+                    |obj_name| create_completion_item(obj_name, "", CompletionItemKind::CLASS)
+                ).collect(),
+                scope.structs.keys().map(
+                    |struct_name| create_completion_item(struct_name, "", CompletionItemKind::STRUCT)
+                ).collect()
+            );
+
+            let mut total: Completables = TYPE_NAME_ITEMS.clone();
+            total.extend(enums); total.extend(objects); total.extend(structs);
             total
         },
         // function, coroutine, event, native...
@@ -271,18 +281,24 @@ pub fn complete(text: &str, pos: Position, registry: &NativeRegistry) -> Vec<Com
             // There are lots of bindings and cloning here
             let mod_names = DECLARATION_MODIFIER_NAME_ITEMS.clone();
             let items: Vec<&CompletionItem> = mod_names.iter().filter(|item| names.contains(&item.label)).collect();
-            let cloned: Vec<CompletionItem> = items.iter().cloned().cloned().collect();
+            let cloned: Completables = items.iter().cloned().cloned().collect();
 
             cloned
         }
         // keywords, types, global tasks, module names, symbols, yada yada...
-        Context::General => GENERAL_NAME_ITEMS.clone(),
+        Context::General => {
+            let scope = scope::build(text, (pos.line + 1, pos.character + 1));
+            let mut completables = symbol_items(&scope);
+            completables.extend(GENERAL_NAME_ITEMS.clone());
+
+            completables
+        },
         Context::Value(v) => {
-            let scope = scope::build(text, pos.line + 1);
+            let scope = scope::build(text, (pos.line + 1, pos.character + 1));
             let mut items = value_items(&v, &scope);
 
             // Then everything General offers, minus what we already listed (avoids duplicate suggestions)
-            let extra: Vec<CompletionItem> = GENERAL_NAME_ITEMS.iter()
+            let extra: Completables = GENERAL_NAME_ITEMS.iter()
                 .filter(|g| !items.iter().any(|i| i.label == g.label))
                 .cloned().collect();
             items.extend(extra);
@@ -327,6 +343,10 @@ fn wanted_type(target: &ValueTarget, scope: &Scope) -> Wanted {
     }
 }
 
+// ------------------------------ \\
+// ----- COMPLETION HELPERS ----- \\
+// ------------------------------ \\
+
 /// Gets the `CompletionItem`s suitable for the `ValueTarget` and scope. This supplies the
 /// items needed, whilst [`wanted_type`] is what actually gets the `Wanted` item kinds.
 /// 
@@ -335,8 +355,8 @@ fn wanted_type(target: &ValueTarget, scope: &Scope) -> Wanted {
 /// 
 /// Value `CompletionItem`s are then given a `sort_text` of **`Some(0...)`**, where the '0'
 /// tells VS Code to put the item above all others.
-fn value_items(target: &ValueTarget, scope: &Scope) -> Vec<CompletionItem> {
-    let mut items: Vec<CompletionItem> = match wanted_type(target, scope) {
+fn value_items(target: &ValueTarget, scope: &Scope) -> Completables {
+    let mut items: Completables = match wanted_type(target, scope) {
         Wanted::Boolean => ["true", "false", "possible"].iter()
             .map(|v| create_completion_item(*v, "boolean value", CompletionItemKind::KEYWORD))
             .collect(),
@@ -358,4 +378,73 @@ fn value_items(target: &ValueTarget, scope: &Scope) -> Vec<CompletionItem> {
         item.sort_text = Some(format!("0{}", item.label));
     }
     items
+}
+
+/// Creates a list of `CompletionItem`s from the given scope's `Symbol`s
+fn symbol_items(scope: &Scope) -> Completables {
+    let mut seen = HashSet::new();
+    scope.symbols.iter().filter(
+        |sym| seen.insert(sym.name.clone())
+    ).map(
+        |s| CompletionItem {
+            label: s.name.clone(),
+            kind: Some(CompletionItemKind::VARIABLE),
+            detail: Some(format!("Typing: {}", symbol_ty(s))),
+            documentation: if let Some(m) = s.modifiers {
+                Some(Documentation::MarkupContent(MarkupContent {
+                    kind: tower_lsp::lsp_types::MarkupKind::Markdown,
+                    value: format!(
+                        "{}",
+                        format!("**Modifiers**:{}", m.document())
+                    )
+                }))
+            } else {
+                None
+            },
+            sort_text: Some(format!("1{}", s.name)),
+            ..Default::default()
+        }
+    ).collect()
+}
+
+/// Simply gets the appropriate type name for a given `Symbol`
+fn symbol_ty(symbol: &Symbol) -> String {
+    if !matches!(symbol.decl_ty, MemberTy::Unknown) {
+        ty_name(&symbol.decl_ty)
+    } else {
+        ty_name(&symbol.ty)
+    }
+}
+
+/// Converts a `MemberTy` to a formatted string for display
+fn ty_name(ty: &MemberTy) -> String {
+    match ty {
+        MemberTy::Unknown => String::from("dynamic"),
+        MemberTy::Key(name) => key_name(name).to_owned(),
+
+        MemberTy::Enum(enum_name) => format!("(Enum) {}", enum_name),
+        MemberTy::EnumMember(member_name) => {
+            let pathing = member_name.join(" -> ");
+            format!("(Sub-Member) {}", pathing)
+        }
+
+        MemberTy::Object(object_name) => format!("(Object) {}", object_name),
+        MemberTy::Struct(struct_name) => format!("(Struct) {}", struct_name),
+    }
+}
+
+/// Returns the Max appropriate name for n from a
+/// `MemberTy::Key(n)`. Returns *dynamic* by default.
+fn key_name<'a>(name: &'a str) -> &'a str {
+    match name {
+        "IntegerType" => "int",
+        "FloatType" => "float",
+        "StringType" => "string",
+        "BooleanType" => "boolean",
+        "CoroutineType" => "coroutine",
+        "ListType" => "list",
+        "DictionaryType" => "dictionary",
+
+        _ => "dynamic"
+    }
 }

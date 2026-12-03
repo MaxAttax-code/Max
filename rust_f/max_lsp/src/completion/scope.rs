@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use max_compiler::lexer::Lexer;
 use max_compiler::parser::Parser;
-use max_compiler::ast::{EnumMember, Expression, ExpressionKind, ModelDefinition, ObjectLikeDefinition, Statement, StatementKind, TypeRef};
+use max_compiler::ast::{Declaration, EnumMember, Expression, ExpressionKind, ModelDefinition, ModifierSet, ObjectLikeDefinition, StatementKind, TypeRef};
+use max_compiler::token::{Token, TokenKind as K};
 
 #[derive(Clone)]
 pub enum MemberTy {
@@ -15,14 +16,225 @@ pub enum MemberTy {
     Unknown,
 }
 
+/// Holds the same *line/column* convention as the public `Span`, but as a type
+type Pos = (u32, u32);
+
 /// A name that is visible at the cursor, with its guessed type. Variables only for now;
 /// parameters will join them soon!
+#[derive(Clone)]
 pub struct Symbol {
     pub name: String,
     /// The best guess to what the symbol holds *now*
     pub ty: MemberTy,
     /// What the user wrote after `as`
-    pub decl_ty: MemberTy
+    pub decl_ty: MemberTy,
+    /// When `None`, this won't even be written in the details
+    pub modifiers: Option<ModifierSet>
+}
+
+#[derive(Clone, PartialEq)]
+enum FrameKind {
+    Branch,
+    Match,
+    Case,
+    Loop,
+    Task,
+    Block,
+    Members
+}
+
+#[derive(Clone)]
+struct Frame { kind: FrameKind, symbols: Vec<Symbol>, deferred: bool }   // deferred = a task body
+
+impl Frame {
+    pub fn new(kind: FrameKind, deferred: bool) -> Self {
+        Frame { kind, symbols: Vec::new(), deferred }
+    }
+}
+
+/// An opener seen (`while`, `define`, `match`...) but whose `do`/`then` hasn't arrived yet.
+/// It carries the names that will be visible inside the block (parameters, loop variables).
+/// 
+/// The deferred represents whether the incomplete body can access variables that may have
+/// already dropped (such as Tasks).
+struct Pending { kind: FrameKind, symbols: Vec<Symbol>, deferred: bool }
+
+impl Pending {
+    pub fn new(kind: FrameKind) -> Self {
+        Pending { kind, symbols: Vec::new(), deferred: false }
+    }
+
+    pub fn into_frame(self) -> Frame {
+        Frame {
+            kind: self.kind,
+            symbols: self.symbols,
+            deferred: self.deferred
+        }
+    }
+}
+
+/// Gets the symbols from a given slice of `Token`s, cursor position, and `ScopeLocals`.
+/// This creates a stack of `Frame`s. Each frame holds it's kind, and is used to
+/// maintain the order of `Pending`.
+/// 
+/// There can only be one `Pending`, and multiple bodies missing an ending conclude will
+/// resolve to the *inner-most* body, essentially collecting the symbols of all the passed-by
+/// bodies.
+/// 
+/// **ALL** declarations at root after the cursor are also collected, since tasks can rely
+/// on these declarations despite being defined before them.
+/// 
+///  -- **CURRENT LIMITATIONS** --
+/// - Expression lambdas (`(x) => x + 1`) do not scope their parameters yet as they do
+/// not rely on body keywords like `do` or `conclude`
+/// - Object-Construction parameters end up visible in object methods
+pub fn symbols_at(tokens: &[Token], cursor: Pos, locals: ScopeLocals) -> Vec<Symbol> {
+    // Our beginning stack
+    let mut stack = vec![Frame::new(FrameKind::Block, false)];
+    let mut pending: Option<Pending> = None;
+    // The stack as it was at the cursor
+    let mut snapshot: Option<Vec<Frame>> = None;
+    // Root declarations AFTER the cursor
+    let mut late_root: Vec<Symbol> = Vec::new();
+    let mut i = 0;
+
+    while i < tokens.len() {
+        if snapshot.is_none() && tokens[i].span.start_pos() >= cursor { snapshot = Some(stack.clone()); }
+
+        // `flag.then(..)`, `x.members`: a keyword after a dot is a member name, not structure
+        if i > 0 && tokens[i - 1].kind == K::Dot { i += 1; continue; }
+
+        match tokens[i].kind {
+            K::IfBegin => pending = Some(Pending::new(FrameKind::Branch)),
+            K::Match => pending = Some(Pending::new(FrameKind::Match)),
+            K::Elif => { pop_if(&mut stack, &[FrameKind::Branch]); pending = Some(Pending::new(FrameKind::Branch)); }
+            K::Maybe => { pop_if(&mut stack, &[FrameKind::Branch]); stack.push(Frame::new(FrameKind::Branch, false)); }
+            K::Else => {
+                // `else` ends an if-branch, or the last case of a match. But either way it opens a replacement block
+                let replaced = if top_is(&stack, FrameKind::Case) { FrameKind::Case } else { FrameKind::Branch };
+                pop_if(&mut stack, &[FrameKind::Branch, FrameKind::Case]);
+                stack.push(Frame::new(replaced, false));
+            }
+            K::Case => { pop_if(&mut stack, &[FrameKind::Case]); pending = Some(Pending::new(FrameKind::Case)); }
+            K::While => pending = Some(Pending::new(FrameKind::Loop)),
+            K::For | K::Foreach => pending = Some(loop_with_variables(tokens, i).unwrap_or(Pending::new(FrameKind::Loop))),
+            K::Def => pending = Some(task_with_parameters(tokens, i, locals)),
+
+            K::Then => stack.push(pending.take().unwrap_or(Pending::new(FrameKind::Branch)).into_frame()),
+            // `=> do` lambdas land here
+            K::Do => stack.push(pending.take().unwrap_or(Pending::new(FrameKind::Block)).into_frame()),
+            K::Members => stack.push(Frame::new(FrameKind::Members, false)),
+
+            K::ConcludeStatement if stack.len() > 1 => {
+                // NOTE: A match is closed by ONE conclude, after its last case body
+                if stack.pop().is_some_and(|f| f.kind == FrameKind::Case) {
+                    pop_if(&mut stack, &[FrameKind::Match]);
+                }
+            }
+
+            K::Decl => {
+                if let Some((decl, used)) = parse_declaration_at(tokens, i) {
+                    let finished_before_cursor = decl.full_span.end_pos() < cursor;
+                    if snapshot.is_none() && finished_before_cursor {
+                        let symbol = symbol_from(&decl, &stack, locals);
+                        stack.last_mut().unwrap().symbols.push(symbol);
+                        // Skip tokens the declaration already consumed
+                        i += used; continue;
+                    }
+                    // Aka a declaration at the root
+                    if snapshot.is_some() && stack.len() == 1 {
+                        late_root.push(symbol_from(&decl, &stack, locals));
+                    }
+                    // A declaration the cursor is INSIDE (`declare f = (x) => do |`) is not skipped, so its block opens
+                }
+            }
+
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let snapshot = snapshot.unwrap_or(stack);       // cursor was at the very end
+    let in_task = snapshot.iter().any(|f| f.deferred);
+    let mut symbols: Vec<Symbol> = snapshot.into_iter().flat_map(|f| f.symbols).collect();   // outermost first
+    if in_task { symbols.splice(..0, late_root); }  // task bodies run later, so later root variables count
+    symbols
+}
+
+/// Pops the stack if the last `Frame` in the stack is one of the given `FrameKind`s
+fn pop_if(stack: &mut Vec<Frame>, kinds: &[FrameKind]) {
+    if stack.len() > 1 && kinds.contains(&stack.last().unwrap().kind) { stack.pop(); }
+}
+
+/// Creates a symbol using the given `Token`'s value.
+/// The types are ignored, and for this reason, this
+/// should be called to create variable symbols.
+fn variable_symbol(token: &Token) -> Symbol {
+    Symbol { name: token.value.clone(), ty: MemberTy::Unknown, decl_ty: MemberTy::Unknown, modifiers: None }
+}
+
+/// Get an `Option<Pending>` from a for loop or foreach loop, where the
+/// starting symbols are the declared variables
+fn loop_with_variables(tokens: &[Token], index: usize) -> Option<Pending> {
+    let starter = tokens.get(index)?;
+    let mut symbols = Vec::new();
+    match starter.kind {
+        K::For => symbols.push(variable_symbol(tokens.get(index + 1).filter(|t| t.kind == K::Identifier)?)),
+        K::Foreach => {
+            for token in &tokens[index + 1..] {
+                // Stop at `in` / `do`, or if the header is unfinished and we've left the line
+                if matches!(token.kind, K::In | K::Do) || token.span.start_line != starter.span.start_line { break; }
+                // Filter out only identifiers
+                if token.kind == K::Identifier { symbols.push(variable_symbol(token)); }
+            }
+        }
+        _ => return None,
+    }
+    Some(Pending { kind: FrameKind::Loop, symbols, deferred: false })
+}
+
+fn task_with_parameters(tokens: &[Token], index: usize, locals: ScopeLocals) -> Pending {
+    // The header ends at `do`, or at the next definition if the user hasn't typed `do` yet
+    let end = index + 1 + tokens[index + 1..].iter().take_while(|t| !matches!(t.kind, K::Do | K::Def)).count();
+    let mut symbols = Vec::new();
+
+    if let Some(with) = tokens[index..end].iter().position(|t| t.kind == K::With) {
+        // The parser reads `(a as int, b, ...)` and stops at the `)`. Which is like... Common sense, no?
+        if let Ok(params) = Parser::new(tokens[index + with + 1..end].to_vec()).parse_parameters() {
+            for p in params {
+                let ty = p.type_ref.as_ref().map_or(MemberTy::Unknown, |t| ty_from_ref(&t.node, locals));
+                symbols.push(Symbol { name: p.name.node, ty: ty.clone(), decl_ty: ty, modifiers: None });
+            }
+        }
+    }
+    Pending { kind: FrameKind::Task, symbols, deferred: true }
+}
+
+/// Return if the top item in the stack's kind matches the given
+fn top_is(stack: &[Frame], kind: FrameKind) -> bool {
+    stack.last().is_some_and(|f| f.kind == kind)
+}
+
+/// From the declaration, stack and locals, infer and create a `Symbol`
+/// from the info.
+fn symbol_from(decl: &Declaration, stack: &[Frame], locals: ScopeLocals) -> Symbol {
+    let known: Vec<Symbol> = stack.iter().flat_map(|f| f.symbols.iter().cloned()).collect();
+    let inferred = infer(&decl.value, &known, locals);
+    let declared = decl.type_ref.as_ref().map_or(MemberTy::Unknown, |r| ty_from_ref(&r.node, locals));
+    let ty = match (&declared, inferred) {
+        (_, t @ MemberTy::EnumMember(_)) => t,
+        (MemberTy::Unknown, inferred) => inferred,
+        (declared, _) => declared.clone(),
+    };
+    let modifiers = Some(decl.modifiers);
+    Symbol { name: decl.name.clone(), ty, decl_ty: declared, modifiers }
+}
+
+/// Runs the real parser on the tokens from `index`; returns the declaration and how many tokens it used
+fn parse_declaration_at(tokens: &[Token], index: usize) -> Option<(Declaration, usize)> {
+    let mut parser = Parser::new(tokens[index..].to_vec());
+    let declaration = parser.parse_declaration().ok()?;
+    Some((declaration, parser.position()))
 }
 
 /// Represents a map of enums/enum members and their respective (sub-)members
@@ -111,7 +323,7 @@ fn infer(expr: &Expression, known: &[Symbol], locals: ScopeLocals) -> MemberTy {
 
         ExpressionKind::Callable { callee, .. } => {
             match &callee.kind {
-                ExpressionKind::MemberAccess { .. } => infer(expr, known, locals),
+                ExpressionKind::MemberAccess { .. } => infer(callee, known, locals),
                 ExpressionKind::Variable(name) => {
                     // Check for 'em objects and structs
                     if let Some((obj_name, _)) = locals.1.iter().find(|(o, _)| *o == name) {
@@ -191,13 +403,6 @@ pub fn enum_children<'a>(enums: &'a EnumMembs, path: &[String]) -> Option<&'a [E
     Some(members)
 }
 
-/// Gets the member found at the end of the given path. This utilises `Option`
-/// to more easily handle errors and getting items.
-pub fn object_members<'a>(objects: &'a ObjectLikes, path: &[String]) -> Option<&'a ObjectLikeDefinition> {
-    let model_definition = objects.get(path.last()?)?;
-    Some(model_definition)
-}
-
 /// Flattens a given Expression of Member accessing into a vector of strings. A single variable
 /// expression always results in a Vector of one item.
 /// ### Visualisation
@@ -218,77 +423,6 @@ fn flatten_chain(expr: &Expression) -> Option<Vec<String>> {
     }
 }
 
-/**
-Walks `statements` and pushes a [`Symbol`] for every declaration that starts on or before
-`cursor_line`, going down into the bodies of `if`, loops and tasks. As it does, it
-collects from the given statements and the cursor line, updating the `Vec<Symbol>` inputted in.
-
-This ignores all statements behind the `cursor_line` (using their span start lines),
-Statements are in source order, so the first one past the cursor ends the walk (`break`).
-
-then searches for each statements kind to match and create valid Symbols to push in.
-This can recursively call itself when going through loop/statement bodies.
-
-**Known limitation:** scoping isn't tracked. A variable declared inside a block that has
-already ended still shows up, because we don't know where blocks end (statement spans cover
-only the first token). That will need whole-statement spans.
-*/
-fn collect(statements: &[Statement], locals: ScopeLocals, cursor_line: u32, out: &mut Vec<Symbol>) {
-    for statement in statements {
-        if statement.span.start_line > cursor_line { break; }
-        match &statement.kind {
-            StatementKind::Declaration(d) => {
-                // First we infer
-                let inferred = infer(&d.value, out, locals);
-                // then get what *could* be the declared type
-                let declared = d.type_ref.as_ref().map_or(MemberTy::Unknown, |r| ty_from_ref(&r.node, locals));
-
-                // and match
-                let ty = match (&declared, inferred) {
-                    /*
-                    WOOOAH! What's '@' doing here?
-                    The '@' symbol simply allows us to bind a value during pattern matching.
-                    In a way, similar to C#!
-                    */
-                    (_, t @ MemberTy::EnumMember(_)) => t,
-
-
-                    // Only inferred
-                    (MemberTy::Unknown, inferred) => inferred,
-
-                    // Known declaration
-                    (declared, _) => declared.clone(),
-                };
-
-                out.push(Symbol { name: d.name.clone(), ty, decl_ty: declared });
-            }
-
-            StatementKind::If(i) => {
-                collect(&i.first.body, locals, cursor_line, out);
-                for e in &i.elifs { collect(&e.body, locals, cursor_line, out); }
-                collect(&i.else_block, locals, cursor_line, out);
-                collect(&i.maybe_block, locals, cursor_line, out);
-            }
-
-            StatementKind::While(w) => collect(&w.body, locals, cursor_line, out),
-
-            StatementKind::For(f) => collect(&f.body, locals, cursor_line, out),
-
-            StatementKind::Foreach(fe) => collect(&fe.body, locals, cursor_line, out),
-
-            StatementKind::Match(ma) => {
-                for case in ma.cases.iter() {
-                    collect(&case.body, locals, cursor_line, out)
-                }
-            }
-
-            StatementKind::TaskDefinition(t) => collect(&t.body, locals, cursor_line, out),
-
-            _ => {}
-        }
-    }
-}
-
 /// Builds the [`Scope`] for a document, using a [`Lexer`] to provide the statements to collect.
 ///
 /// `cursor_line` is **1-based**, to match the spans in the AST; callers convert from LSP's
@@ -301,12 +435,12 @@ fn collect(statements: &[Statement], locals: ScopeLocals, cursor_line: u32, out:
 /// 
 /// Self Note: *Caching by document version is the obvious
 /// optimisation if this ever feels slow.*
-pub fn build(text: &str, cursor_line: u32) -> Scope {
+pub fn build(text: &str, cursor: Pos) -> Scope {
     let mut scope = Scope { symbols: Vec::new(), enums: HashMap::new(), objects: HashMap::new(), structs: HashMap::new() };
 
     // A lexer error anywhere (unterminated string/comment) means no scope for now
     let Ok(tokens) = Lexer::new(text).tokenise() else { return scope };
-    let (statements, _diagnostics) = Parser::new(tokens).parse();
+    let (statements, _) = Parser::new(tokens.clone()).parse();
 
     for s in &statements {
         match &s.kind {
@@ -326,6 +460,6 @@ pub fn build(text: &str, cursor_line: u32) -> Scope {
             _ => {}
         }
     }
-    collect(&statements, (&scope.enums, &scope.objects, &scope.structs), cursor_line, &mut scope.symbols);
+    scope.symbols = symbols_at(&tokens, cursor, (&scope.enums, &scope.objects, &scope.structs));
     scope
 }
