@@ -28,6 +28,17 @@ impl Span {
     pub fn warning(self, code: &'static str, message: impl Into<String>) -> MaxDiagnostic {
         MaxDiagnostic::new(Severity::Warning, code, message.into(), self)
     }
+
+    /// Transforms this span into the equivalent of (`Pos`, `Pos`) for the LSP
+    pub fn to_pos(self) -> ((u32, u32), (u32, u32)) {
+        ((self.start_line, self.start_column), (self.end_line, self.end_column))
+    }
+    pub fn start_pos(self) -> (u32, u32) {
+        self.to_pos().0
+    }
+    pub fn end_pos(self) -> (u32, u32) {
+        self.to_pos().1
+    }
 }
 
 /// Any value that also remembers where it came from
@@ -200,6 +211,35 @@ pub struct ModifierSet {
     pub mutability: Option<Mutability>,
 }
 
+impl ModifierSet {
+    /// Formats this into documentation, resulting in being formatted as:\
+    /// **Mutability** **Lifecycle**
+    /// 
+    /// If there are no modifiers found at all, then **None** as a string is given.
+    pub fn document(&self) -> String {
+        // If there are no modifiers found, use 'Modifiers: None'
+        let mut documentation = String::new();
+        if let Some(mutable) = self.mutability {
+            let name = match mutable {
+                Mutability::Fixed => "fixed"
+            };
+            documentation += &format!(" {}", name);
+        }
+        if let Some(lifecycle) = self.lifecycle {
+            let name = match lifecycle {
+                Lifecycle::Monic => "monic",
+                Lifecycle::Open => "open"
+            };
+            documentation += &format!(" {}", name);
+        }
+        
+        if documentation.is_empty() {
+            documentation += " None";
+        };
+        documentation
+    }
+}
+
 /// Seperate from lib.rs, requires no struct
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParameterKind {
@@ -361,7 +401,8 @@ pub struct Declaration {
     pub type_ref: Option<Spanned<TypeRef>>,
     pub value: Expression,
     pub resortable: Option<Expression>,
-    pub name_span: Span
+    pub name_span: Span,
+    pub full_span: Span
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -416,10 +457,24 @@ pub struct ForeachStatement {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Case {
-    /// The expression to match against the match statements result
-    pub condition: Expression,
+    /// The expression(s) to match against the match statements result.
+    /// Each pattern has it's own span too
+    pub conditions: Vec<Spanned<Pattern>>,
     /// The body. Keep in mind with declaring a value to match statement, all case bodies require a return statement.
     pub body: Vec<Statement>
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    /// Basic primitive values
+    Value(Expression),
+    /// Ranges: Numeric (x to y) or Enumerables (enum.memberX to enum.memberY).\
+    /// Enumerable ranges rely on the enum member enumerable values, and ignore sub-members.
+    Range { start: Expression, end: Expression },
+    /// Direct comparison, like `> -15` or `!= 40`
+    Compare { op: ComparisonOp, value: Expression },
+    /// Checking against the expression type (`as typeName`), attaching an optional binding
+    Type { r#type: Spanned<TypeRef>, binding: Option<String> }
 }
 
 #[derive(Debug, Clone, PartialEq)]
