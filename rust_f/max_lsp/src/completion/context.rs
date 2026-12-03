@@ -1,9 +1,10 @@
 use max_bytecode::MaxType;
-use max_compiler::ast::{Attributes, Declaration, FieldMember, ModelMember, ModelMemberKind, ObjectLikeDefinition, TaskMember};
+use max_compiler::ast::{Attributes, FieldMember, ModelMember, ModelMemberKind, TaskMember};
 use max_compiler::{ast::EnumMember, lexer::Lexer};
 use max_compiler::token::{Token, TokenKind as K};
 use max_runtime::natives::{MemberInfo, NativeRegistry, ParamSpec};
 use super::scope::*;
+use super::Completables;
 use tower_lsp::lsp_types::{CompletionItem, CompletionItemKind, Documentation, InsertTextFormat, MarkupContent, Position};
 
 /// Returns the part of the cursor's line **before** the cursor.
@@ -268,7 +269,7 @@ empty. We return nothing rather than guess.
 Not handled yet: native modules (`math.`) and user modules (`util.`). Those
 are separate branches that go before the final `vec![]`.
 */
-pub fn complete_member(chain: &[String], scope: &Scope, registry: &NativeRegistry) -> Vec<CompletionItem> {
+pub fn complete_member(chain: &[String], scope: &Scope, registry: &NativeRegistry) -> Completables {
     if let Some(sym) = scope.symbols.iter().rev().find(|s| s.name == chain[0]) {
         let mut ty = sym.ty.clone();
         for segment in &chain[1..] {
@@ -289,11 +290,11 @@ pub fn complete_member(chain: &[String], scope: &Scope, registry: &NativeRegistr
     // Infants? I couldn't think of anything else haha
     if let Some(enum_infants) = enum_children(&scope.enums, chain) {
         let items = enum_members(enum_infants);
-        return items;
+        if !items.is_empty() { return items; }
     }
 
-    if let Some(object_definition) = object_members(&scope.objects, chain) {
-        let items = object_like_completions(&object_definition, true);
+    if let [name] = chain {
+        let items = object_like_member_items(&scope.objects, name, true);
         return items;
     }
     
@@ -306,7 +307,7 @@ pub fn complete_member(chain: &[String], scope: &Scope, registry: &NativeRegistr
 /// have any `sub_members`, the count is written in details, or in the case of
 /// `sub_enum_reference`, the referenced enum's name. The `CompletionItemKind` is
 /// always `CompletionItemKind::ENUM_MEMBER`
-fn enum_members(enum_members: &[EnumMember]) -> Vec<CompletionItem> {
+fn enum_members(enum_members: &[EnumMember]) -> Completables {
     enum_members.iter().map(|member| {
         let mut detail = format!("Enum-member: {}\nEnumerable: {}", member.name, member.enumerable);
 
@@ -329,8 +330,11 @@ fn enum_members(enum_members: &[EnumMember]) -> Vec<CompletionItem> {
 /// 
 /// *In Context of an Object called `Player` that is instantiated as `player`*\
 /// Items for the object-like called `name`. Gives (**only**) static members when `statics` is true
-/// (`Player.`), or its instance members otherwise (`player.`). An unknown name gives nothing.
-fn object_like_completions(object: &ObjectLikeDefinition, statics: bool) -> Vec<CompletionItem> {
+/// 
+/// This works for both structs and objects. Simply pass in the respective `ObjectLikes`
+/// map into the function, and it will find by the name.
+fn object_like_member_items(objects: &ObjectLikes, name: &str, statics: bool) -> Completables {
+    let Some(object) = objects.get(name) else { return vec![] };
     object.members.iter()
         // Differentiate instances and statics
         .filter(|m| member_attributes(m).is_static == statics)
@@ -341,46 +345,9 @@ fn object_like_completions(object: &ObjectLikeDefinition, statics: bool) -> Vec<
         .collect()
 }
 
-/// This calls `object_like_completions` to do the work. This simply first looks up the
-/// definition from the given objects and `name`.
-/// 
-/// This works for both structs and objects. Simply pass in the respective `ObjectLikes`
-/// map into the function, and it will find by the name.
-fn object_like_member_items(objects: &ObjectLikes, name: &str, statics: bool) -> Vec<CompletionItem> {
-    let Some(object) = objects.get(name) else { return vec![] };
-    object_like_completions(object, statics)
-}
-
 /// Simply obtains the attributes of a given `ModelMember`
 fn member_attributes(member: &ModelMember) -> Attributes {
     match member { ModelMember::Field(f) => f.attributes, ModelMember::Task(t) => t.attributes }
-}
-
-/// Produces markdown information for the modifiers of the
-/// given declaration. No modifiers outputs **`Modifiers: None`**
-fn modifiers_info(decl: &Declaration) -> String {
-    // If there is not modifier found, use 'Modifiers: None'
-    let mut documentation = String::new();
-    if let Some(mutable) = decl.modifiers.mutability {
-        use max_compiler::ast::Mutability;
-        let name = match mutable {
-            Mutability::Fixed => "fixed"
-        };
-        documentation += &format!(" {}", name);
-    }
-    if let Some(lifecycle) = decl.modifiers.lifecycle {
-        use max_compiler::ast::Lifecycle;
-        let name = match lifecycle {
-            Lifecycle::Monic => "monic",
-            Lifecycle::Open => "open"
-        };
-        documentation += &format!(" {}", name);
-    }
-    
-    if documentation.is_empty() {
-        documentation += " None";
-    };
-    documentation
 }
 
 fn field_item(f: &FieldMember, is_struct: bool) -> CompletionItem {
@@ -391,7 +358,7 @@ fn field_item(f: &FieldMember, is_struct: bool) -> CompletionItem {
         kind: Some(CompletionItemKind::FIELD),
         documentation: Some(Documentation::MarkupContent(MarkupContent {
             kind: tower_lsp::lsp_types::MarkupKind::Markdown,
-            value: format!("{attributes}\n- **Modifiers**:{}", modifiers_info(&f.declaration)),
+            value: format!("{attributes}\n- **Modifiers**:{}", f.declaration.modifiers.document()),
         })),
         ..Default::default()
     }
@@ -402,7 +369,7 @@ fn task_item(t: &TaskMember, is_struct: bool) -> CompletionItem {
     CompletionItem {
         label: t.to_name(),
         detail: Some(format!("Task '{}'", t.definition.name)),
-        kind: Some(CompletionItemKind::FIELD),
+        kind: Some(CompletionItemKind::METHOD),
         documentation: Some(Documentation::MarkupContent(MarkupContent {
             kind: tower_lsp::lsp_types::MarkupKind::Markdown,
             value: format!("{attributes}\n- **Task-Kind**: {}", t.definition.kind),
