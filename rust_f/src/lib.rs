@@ -20,6 +20,9 @@ pub enum Op {
 
     Store(StoreOperand),
     TemporaryStore(u64),
+    /// `TemporaryStore`, but also inserts into the VMs `temporary_declared_types` using
+    /// a given variable name to access it's entry
+    TemporaryStoreMatch(u64, Option<String>),
     Update(UpdateOperand),
     Load(String),
     TemporaryLoad(u64),
@@ -38,6 +41,8 @@ pub enum Op {
     Compare(CompareOp),
     Index,
     UpdateIndex(UpdateIndexOperand),
+    /// Specified for Match statements, with different match kinds
+    Match(MatchKind),
 
     Call(TaskCallOperand),
     CallNative(TaskCallOperand),
@@ -138,6 +143,7 @@ impl MaxType {
         IntegerTypes are assignable to FloatTypes
 
         ```
+        # use max_bytecode::MaxType;
         let integerType = MaxType::IntegerType;
 
         println!("{}", integerType.is_assignable_to(MaxType::FloatType)) // Prints true
@@ -324,6 +330,16 @@ pub struct MemberAccessOperand {
     pub access_type: MemberAccessType
 }
 
+/// Match kinds for the `Op::Match`. Comparing is not included as it is
+/// already well-handled by the `Op::Compare` code
+#[derive(Debug, Clone, PartialEq)]
+pub enum MatchKind {
+    Value,
+    Range,
+    Type(MaxType),
+    TypeWithSlot(MaxType, u64),
+}
+
 
 // -------------------- \\
 // --- TASK CALLING --- \\
@@ -378,17 +394,37 @@ pub struct EnumMember {
     /// A reference to another enum that this member is sub-split into.
     /// Keep in mind that if this is not **None**, `sub_members` must be an empty vector
     pub sub_enum_reference: Option<String>,
+    /// The members this one was reached **through** via `$ OtherEnum` references, outermost first.
+    /// Empty for members that weren't resolved across a reference
+    pub sub_pathing: Vec<(String, Vec<String>)>
 }
 
 impl EnumMember {
     /// The Enum name attached with the path to this member
     pub fn full_name(&self) -> String {
+        if let Some(first_path) = self.sub_pathing.first() {
+            let enum_name = &first_path.0;
+            let mut pathing: Vec<String> = Vec::new();
+            for (_, path) in &self.sub_pathing {
+                pathing.extend(path.clone());
+            }
+            return format!("{}.{}.{}",
+                enum_name, pathing.join("."), self.path.join("."));
+        }
         format!("{}.{}", self.enum_name, self.path.join("."))
     }
 
-    /// Same enum *and* same route inside it. Deliberately ignores `enumerable` and sub-members
+    /// Same enum *and* same route inside it. Deliberately ignores `enumerable`.\
+    /// Sub-pathing is also used for sub-enum referenced members
     pub fn is_same_member(&self, other: &EnumMember) -> bool {
-        self.enum_name == other.enum_name && self.path == other.path
+        (self.enum_name == other.enum_name || other.sub_pathing.iter().any(|(e, _)| *e == self.enum_name)) && self.path == other.path
+    }
+
+    /// Finds if this member is the same member as `ancestor`, or anywhere **beneath** it.
+    pub fn is_within(&self, ancestor: &EnumMember) -> bool {
+        let beneath = |e: &str, p: &[String]| e == ancestor.enum_name && p.starts_with(&ancestor.path);
+        // Rely either on direct pathing, or using sub-pathing
+        beneath(&self.enum_name, &self.path) || self.sub_pathing.iter().any(|(enum_name, path)| beneath(enum_name, path))
     }
 }
 
