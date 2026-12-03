@@ -1128,6 +1128,7 @@ impl<'a> Compiler<'a> {
                 sub_members: self.build_members(enum_name, &path, &member.sub_members)?,
                 path,
                 sub_enum_reference: member.sub_enum_reference.clone(),
+                sub_pathing: Vec::new()
             });
         }
 
@@ -1354,11 +1355,13 @@ impl<'a> Compiler<'a> {
         let zero_step_exit = self.emit_jump(bc::Op::JumpIfFalse);
         let past_zero_check = self.emit_jump(bc::Op::Jump);
 
+        // The error jump lands *HERE*
         let zero_step_error = self.ops.len();
         self.emit(bc::Op::ExitScope);
         self.emit(bc::Op::Throw(String::from("A for loops step amount cannot be 0")));
         self.patch_jump(zero_step_exit, zero_step_error);
 
+        // The condition jump lands *HERE*
         let condition_start = self.ops.len();
         self.patch_jump(past_zero_check, condition_start);
 
@@ -1483,35 +1486,61 @@ impl<'a> Compiler<'a> {
              - If no match is made and an 'else' exists, go through that instead
              * The else is run too if no break from the other cases are hit!
         */
+
+        // First, ensure that all cases with binding patterns cannot be fallen through to
+        for i in 0..statement.cases.len() {
+            let case = &statement.cases[i];
+            if let Some(index) = i.checked_sub(1) {
+                let previous_case = &statement.cases.get(index);
+                // Previous case exists -> Pattern is a Type pattern (alone) -> Type pattern has a binding
+                if let Some(previous_case) = previous_case
+                    && let [Spanned { node, span }] = case.conditions.as_slice()
+                    && let Pattern::Type { binding, .. } = node
+                    && binding.is_some()
+                {
+                    if !Compiler::always_exits(&previous_case.body) {
+                        return Err(span.error("fall-through-binding-case", "Cannot let a case fall-through to a binding pattern"));
+                    }
+                }
+            }
+        }
+
         let slot = self.ctx.alloc_slot();
         self.compile_expression(&statement.condition)?;
-        self.emit(bc::Op::TemporaryStore(slot));
+        // Also track the variable name if possible!
+        let subject_variable = match &statement.condition.kind {
+            ExpressionKind::Variable(name) => Some(name.clone()),
+            _ => None,
+        };
+        self.emit(bc::Op::TemporaryStoreMatch(slot, subject_variable));
 
         let depth = self.variable_scopes.len();
         // `Match` JumpKind specifically!
         self.push_jump_context(JumpKind::Match, depth, depth);
 
         // 1. Tests: a match jumps to its body
-        let mut body_jumps = Vec::new();
+        let mut body_jumps: Vec<Vec<usize>> = Vec::new();
         for case in &statement.cases {
-            self.emit(bc::Op::TemporaryLoad(slot));
-            self.compile_expression(&case.condition)?;
-            self.emit(bc::Op::Compare(bc::CompareOp::Equal));
+            let mut hits = Vec::new();
+            for condition in &case.conditions {
+                self.compile_case_patterns(slot, &condition.node)?;
+                let next_test = self.emit_jump(bc::Op::JumpIfFalse);
+                hits.push(self.emit_jump(bc::Op::Jump));
 
-            let next_test = self.emit_jump(bc::Op::JumpIfFalse);
-            body_jumps.push(self.emit_jump(bc::Op::Jump));
-
-            let here = self.ops.len();
-            self.patch_jump(next_test, here);
+                let here = self.ops.len();
+                self.patch_jump(next_test, here);
+            }
+            // The hits representing all jumps for a case expression
+            body_jumps.push(hits);
         }
         // Nothing matched: step over every case body
         let to_default = self.emit_jump(bc::Op::Jump);
 
         // 2. Bodies, in order. With no jump between them, a body without `break` runs into the next
-        for (case, jump) in statement.cases.iter().zip(body_jumps) {
+        for (case, hits) in statement.cases.iter().zip(body_jumps) {
             let start = self.ops.len();
-            self.patch_jump(jump, start);
-            self.compile_scoped_block(&case.body)?;
+            for jump in hits {self.patch_jump(jump, start) }
+            self.compile_case_body(&case, slot)?;
         }
 
         // 3. The default 'else'
@@ -1526,6 +1555,84 @@ impl<'a> Compiler<'a> {
         // Patch all breaks. We don't do skips in matches, boy
         for jump in context.break_jumps { self.patch_jump(jump, end); }
         Ok(())
+    }
+
+    fn compile_case_body(&mut self, case: &Case, slot: u64) -> Result<(), MaxDiagnostic> {
+        self.emit(bc::Op::EnterScope);
+        self.enter_compiler_scope();
+
+        // When a type binding is found (alone!)
+        // With type bindings, they must be the only pattern available
+        if let [Spanned { node, span}] = case.conditions.as_slice()
+            && let Pattern::Type { r#type, binding: Some(name) } = node
+        {
+            if self.has_duplicate_naming(name) {
+                return Err(error(*span, "duplicate-binding",
+                    format!("Invalid binding; A variable named '{name}' already exists.")));
+            }
+            let max_type = self.convert_type(&r#type.node, r#type.span)?;
+            self.variable_scopes.last_mut().expect("the compiler always has a scope")
+                .insert(name.clone(), VarInfo::default());
+            
+            self.emit(bc::Op::TemporaryLoad(slot));
+            self.emit(bc::Op::Store(bc::StoreOperand {
+                name: name.clone(), modifiers: bc::Modifiers::e_new(),
+                max_type: Some(max_type), resort_value: None,
+            }));
+        }
+        self.compile_statements(&case.body)?;
+        self.emit(bc::Op::ExitScope);
+        self.exit_compiler_scope();
+        Ok(())
+    }
+
+    fn compile_case_patterns(&mut self, slot: u64, condition: &Pattern) -> Result<(), MaxDiagnostic> {
+        use max_bytecode::MatchKind;
+        match condition {
+            Pattern::Value(val) => {
+                self.emit(bc::Op::TemporaryLoad(slot));
+                self.compile_expression(val)?;
+                self.emit(bc::Op::Match(MatchKind::Value));
+            }
+            Pattern::Compare { op, value } => {
+                // Like normal comparisons, we emit (matchExpression, caseExpression, comparisonOp)
+                self.emit(bc::Op::TemporaryLoad(slot));
+                self.compile_expression(value)?;
+                self.emit(bc::Op::Compare(compare_op(*op)));
+            }
+            Pattern::Range { start, end } => {
+                self.emit(bc::Op::TemporaryLoad(slot));
+                self.compile_expression(start)?;
+                self.compile_expression(end)?;
+                self.emit(bc::Op::Match(MatchKind::Range));
+            }
+            Pattern::Type { r#type, .. } => {
+                let max_type = self.convert_type(&r#type.node, r#type.span)?;
+                self.emit(bc::Op::TemporaryLoad(slot));
+                self.emit(bc::Op::Match(MatchKind::TypeWithSlot(max_type, slot)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Ensures a given body always exits one way or another, through a `break`,
+    /// `skip` or `return`.
+    /// 
+    /// If statements and Match statements at the end are also checked, as they are
+    /// the only statements with branches.
+    fn always_exits(body: &[Statement]) -> bool {
+        match body.last().map(|s| &s.kind) {
+            Some(StatementKind::Break | StatementKind::Skip | StatementKind::Return(_)) => true,
+            Some(StatementKind::If(i)) => !i.else_block.is_empty()
+                && Compiler::always_exits(&i.first.body)
+                && i.elifs.iter().all(|b| Compiler::always_exits(&b.body))
+                && Compiler::always_exits(&i.maybe_block)
+                && Compiler::always_exits(&i.else_block),
+            Some(StatementKind::Match(m)) => m.default.is_some()
+                && m.cases.iter().all(|case| Compiler::always_exits(&case.body)),
+            
+            _ => false,
+        }
     }
 
     fn compile_return(&mut self, value: Option<&Expression>, span: Span) -> Result<(), MaxDiagnostic> {
