@@ -69,6 +69,9 @@ impl Parser {
         self.peek_kind(0) == Some(kind)
     }
 
+    /// Get current position, since the Parser position is not public
+    pub fn position(&self) -> usize { self.pos }
+
     /**
     Checks the current token kind against the given Kind, **without** consuming.
     If the kind matches, then return a `MaxDiagnostic` Error with the given code and message.\
@@ -854,8 +857,8 @@ impl Parser {
         Err(self.error_here("unknown-identifier-statement", "Expected an assignment or task call."))
     }
 
-    fn parse_declaration(&mut self) -> Result<Declaration, MaxDiagnostic> {
-        self.expect::<&str>(K::Decl, None)?;
+    pub fn parse_declaration(&mut self) -> Result<Declaration, MaxDiagnostic> {
+        let decl_span = self.expect::<&str>(K::Decl, None)?.span;
 
         let mut modifiers = ModifierSet::default();
         while self.check(K::Modifier) {
@@ -887,6 +890,8 @@ impl Parser {
         let type_ref = if self.eat(K::As) { Some(self.parse_span_type()?) } else { None };
 
         let value: Expression;
+        // Always at the name, since `declare name` is valid
+        let mut final_span = name_span;
 
         // No '=' means automatically a `nil`
         if !self.check(K::Equals) {
@@ -899,6 +904,7 @@ impl Parser {
             // Consume the '='. We use 'expect' for safety at all times!
             self.expect::<&str>(K::Equals, None)?;
             value = self.parse_expression()?;
+            final_span = value.span;
         }
 
         let mut resortable = None;
@@ -908,6 +914,7 @@ impl Parser {
             if matches!(resort.kind, ExpressionKind::Nil) {
                 return Err(self.error_here("resort-nil", "Cannot resort a value to nil"));
             }
+            final_span = resort.span;
             resortable = Some(resort);
         }
 
@@ -915,7 +922,9 @@ impl Parser {
             self.pos += 1; // We don't stop the parser at the semicolon
         }
 
-        Ok(Declaration { name, modifiers, type_ref, value, resortable, name_span })
+        let full_span = decl_span.to(final_span);
+
+        Ok(Declaration { name, modifiers, type_ref, value, resortable, name_span, full_span})
     }
 
     fn parse_if(&mut self) -> Result<IfStatement, MaxDiagnostic> {
@@ -1024,10 +1033,14 @@ impl Parser {
         self.expect(K::To, Some("Use 'to' in order to signal where the for loop ends"))?;
         let limit = self.parse_expression()?;
 
+        let mut decl_end = limit.span;
+
         // Our step is 1 by default
         let step = if self.eat(K::Comma) {
             self.expect(K::Step, Some("A comma after the inital for loop declaration indicates a step value"))?;
-            self.parse_expression()?
+            let parsed = self.parse_expression()?;
+            decl_end = parsed.span;
+            parsed
         } else {
             // Let our span be where the step *would* be 🍕🍕🍕 I got hungry
             let span: Span = self.current_safe()?.span;
@@ -1038,6 +1051,8 @@ impl Parser {
         let body = self.parse_block(&[K::ConcludeStatement], for_span)?;
         self.expect_conclusion("Expected a 'conclude' to end a for loop")?;
 
+        let full_span = name_span.to(decl_end);
+
         // The declaration for the for statement looper
         let declaration = Declaration {
             name,
@@ -1045,7 +1060,8 @@ impl Parser {
             type_ref: None,
             value: start,
             resortable: None,
-            name_span
+            name_span,
+            full_span
         };
 
         Ok(ForStatement { declaration, limit, step, body })
@@ -1114,7 +1130,6 @@ impl Parser {
         let mut else_case: Option<Vec<Statement>> = None;
 
         loop {
-
             // Very special exception for the one 'else' case
             if let Some(kind) = self.peek_kind(0) && kind == K::Else {
                 let else_token = self.consume()?;
@@ -1125,12 +1140,12 @@ impl Parser {
             }
 
             let case_span = self.expect(K::Case, Some("A match case is started by 'case'"))?.span;
-            let expression = self.parse_expression()?;
+            let conditions = self.parse_case_patterns()?;
             self.expect(K::Do, Some("Expected a 'do' after a match case condition"))?;
             let body = self.parse_block(&stops, case_span)?;
 
             let case: Case = Case {
-                condition: expression,
+                conditions,
                 body
             };
             cases.push(case);
@@ -1145,6 +1160,88 @@ impl Parser {
         // This fn always moves immediately unto the next token after the match statement
 
         Ok((cases, else_case))
+    }
+
+    /// Specific to finding case expressions
+    fn parse_case_patterns(&mut self) -> Result<Vec<Spanned<Pattern>>, MaxDiagnostic> {
+        let mut patterns: Vec<Spanned<Pattern>> = Vec::new();
+        // Loop for multiple patterns
+        loop {
+            // Our `Compare` types
+            if let Some(comparer) = Self::comparison_op(self.current_safe()?.kind) {
+                self.consume()?;
+                let next = self.parse_expression()?;
+                let pattern = Spanned {
+                    span: next.span,
+                    node: Pattern::Compare { op: comparer, value: next }
+                };
+                patterns.push(pattern);
+
+                if self.eat(K::Comma) {
+                    continue;
+                    // Note that returning here returns from the entire fn!
+                } else { return Ok(patterns); }
+            }
+            else if self.eat(K::As) {
+                // NUH UH!!!
+                if !patterns.is_empty() {
+                    // Unwrap safely, since we know it's not empty
+                    let span = patterns.first().unwrap().span.to(patterns.last().unwrap().span);
+                    return Err(span.error("type-pattern-overload", "Type-matching patterns must be alone"));
+                }
+
+                let r#type = self.parse_span_type()?;
+                // These two would signify no binding
+                if self.check(K::Do) || self.check(K::Comma) {
+                    let pattern = Spanned {
+                        span: r#type.span,
+                        node: Pattern::Type { r#type: r#type.clone(), binding: None }
+                    };
+                    patterns.push(pattern);
+
+                    if self.eat(K::Comma) {
+                        // NUH UH AGAIN!!!
+                        return Err(r#type.span.error("type-pattern-overload", "Type-matching patterns must be alone"));
+                    } else { return Ok(patterns); }
+                }
+                let binding =
+                    self.expect(K::Identifier, Some("A binding must be a valid identifier name"))?;
+                let pattern = Spanned {
+                    span: r#type.span.to(binding.span),
+                    node: Pattern::Type { r#type: r#type, binding: Some(binding.value) }
+                };
+                patterns.push(pattern);
+
+                if self.eat(K::Comma) {
+                    continue;
+                } else { return Ok(patterns); }
+            }
+
+            // Now these two only need expressions
+            let start = self.parse_expression()?;
+            if self.eat(K::To) {
+                let end = self.parse_expression()?;
+                let pattern = Spanned {
+                    span: start.span.to(end.span),
+                    node: Pattern::Range { start, end }
+                };
+                patterns.push(pattern);
+
+                if self.eat(K::Comma) {
+                    continue;
+                } else { return Ok(patterns); }
+            }
+            // No `to` -> just simple expression
+            let pattern = Spanned {
+                span: start.span,
+                node: Pattern::Value(start)
+            };
+            patterns.push(pattern);
+            
+            if self.eat(K::Comma) {
+                continue;
+            } else { return Ok(patterns); }
+        }
     }
 
     /// Validates the order of a given Vector of `Parameter`.
@@ -1172,7 +1269,7 @@ impl Parser {
     }
 
     /// Parses parameters, this always begins by expecting a left parenthesis
-    fn parse_parameters(&mut self) -> Result<Vec<Parameter>, MaxDiagnostic> {
+    pub fn parse_parameters(&mut self) -> Result<Vec<Parameter>, MaxDiagnostic> {
         self.expect::<&str>(K::LeftParenthesis, None)?;
 
         let mut parameters = Vec::new();
