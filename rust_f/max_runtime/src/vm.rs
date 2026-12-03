@@ -541,6 +541,18 @@ impl Value {
         Value::Boolean(is_true)
     }
 
+    /// More **strict** than assignment; This should be used for `case as T`,
+    /// in order to prevent unwanted leniency (such as ints being considered floats).
+    pub fn pattern_matching(&self, ty: &MaxType) -> bool {
+        match (self, ty) {
+            (Value::Nil, _) => false,
+            (Value::Integer(_), MaxType::FloatType) => false,
+            (Value::Possible(p), MaxType::BooleanType) => p.borrow().current.is_some(),
+
+            _ => VirtualMachine::check_value_compatibility(ty, self)
+        }
+    }
+
     /// Gives the runtime string name of the type the value would be
     pub fn get_runtime_typename(&self) -> Option<String> {
         match self {
@@ -700,6 +712,8 @@ pub struct VirtualMachine {
     /// A vector of all constructions of an `ObjectStructure`
     constructions: Vec<Arc<ObjectLikeStructure>>,
     temporaries: HashMap<u64, Value>,
+    /// Identical to `temporaries`, but instead stores the `MaxType`s of the temporary slots
+    temporary_declared_types: HashMap<u64, MaxType>,
 
     call_stack: Vec<CallFrame>,
     native_registry: NativeRegistry,
@@ -729,6 +743,7 @@ impl VirtualMachine {
             static_scopes: HashMap::new(),
             constructions: Vec::new(),
             temporaries: HashMap::new(),
+            temporary_declared_types: HashMap::new(),
             call_stack: vec![],
             native_registry: NativeRegistry::new(),
             active_instructions: Arc::default(),
@@ -747,7 +762,9 @@ impl VirtualMachine {
     /// Must have a Bytecode param passed in
     pub fn run(&mut self, module_name: String, bytecode: Bytecode) {
         let binding = module_name.clone();
-        self.run_chunk(module_name, bytecode).map_err(|c| format!("Error running file {}: {}", binding, c.message)).unwrap_or(());
+        if let Err(error) = self.run_chunk(module_name, bytecode) {
+            eprintln!("Error running file {}: {}", binding, error.message);
+        }
     }
 
     /// Begins executing the first 'main' file found, starting from instruction zero
@@ -756,7 +773,9 @@ impl VirtualMachine {
         let main_module = self.modules.get(MAIN_MODULE).cloned().expect("No main.max file inside modules found!");
 
         // Begin execution loop starting at instruction 0 in mainD
-        self.run_chunk(String::from(MAIN_MODULE), main_module).map_err(|c| format!("Error running main.max: {}", c.message)).unwrap_or(());
+        if let Err(error) = self.run_chunk(String::from(MAIN_MODULE), main_module) {
+            eprintln!("Error running main.max: {}", error.message);
+        }
     }
 
     /// The function that runs through any bytecode given.
@@ -1172,6 +1191,23 @@ impl VirtualMachine {
                     }
                     else {
                         return Self::runtime_error(format!("[IP {:04}] No value found to store in temporaries.", ip));
+                    }
+                }
+
+                Op::TemporaryStoreMatch(slot, source_variable) => {
+                    if let Some(value) = self.stack.pop() {
+                        self.temporaries.insert(*slot, value);
+                        let declared_type = source_variable.as_deref()
+                            .and_then(|name| self.lookup_variable(name))
+                            .and_then(|entry| entry.max_type.clone());
+
+                        if let Some(declared_type) = declared_type {
+                            self.temporary_declared_types.insert(*slot, declared_type);
+                        } else {
+                            self.temporary_declared_types.remove(slot);
+                        }
+                    } else {
+                        return Self::runtime_error(format!("[IP {:04}] No value found to store in match temporary.", ip));
                     }
                 }
                 
@@ -1607,6 +1643,44 @@ impl VirtualMachine {
                     self.stack.push(Value::logical_or(&left, &right));
                 }
 
+                Op::Match(kind) => {
+                    let matched = match kind {
+                        MatchKind::Value => {
+                            let (case, subject) =
+                                (self.stack.pop().unwrap_or(Value::Nil), self.stack.pop().unwrap_or(Value::Nil));
+
+                            // Enums are specialised here!
+                            Self::match_value(&subject, &case)
+                        }
+
+                        MatchKind::Range => {
+                            let (high_end, low_end, subject) =
+                                (self.stack.pop().unwrap_or(Value::Nil), self.stack.pop().unwrap_or(Value::Nil), self.stack.pop().unwrap_or(Value::Nil));
+
+                            // Again, enum have special cases!
+                            self.match_range(&subject, &low_end, &high_end)?
+                        }
+
+                        MatchKind::Type(r#type) => {
+                            let loaded_temp = self.stack.pop().unwrap_or(Value::Nil);
+
+                            Value::pattern_matching(&loaded_temp, r#type)
+                        }
+
+                        MatchKind::TypeWithSlot(r#type, slot) => {
+                            let loaded_temp = self.stack.pop().unwrap_or(Value::Nil);
+
+                            self.temporary_declared_types.get(slot)
+                                .map_or_else(
+                                    || Value::pattern_matching(&loaded_temp, r#type),
+                                    |declared_type| declared_type == r#type,
+                                )
+                        }
+                    };
+
+                    self.stack.push(Value::Boolean(matched));
+                }
+
 
                 /*
                  -------------------
@@ -2006,17 +2080,212 @@ impl VirtualMachine {
         // We just got sub members? Then simply search through the enum's sub-members
         // This looks simple, but I promise it wasn't easy to make
         if let Some(found) = parent.sub_members.iter().find(|m| m.name == name) {
-            return Some(found.clone());
+            let mut child = found.clone();
+            child.sub_pathing = parent.sub_pathing.clone();
+            return Some(child);
         }
 
         // Derefs the name, seeing if it is defined
         let reference = parent.sub_enum_reference.as_deref()?;
-
         // Defined in this module at runtime, otherwise search the loaded modules
         let target = self.enums.get(reference)
             .or_else(|| self.modules.values().find_map(|b| b.enums.get(reference)))?;
 
-        target.enum_members.iter().find(|m| m.name == name).cloned()
+        let mut child = target.enum_members.iter().find(|m| m.name == name).cloned()?;
+        // Update the pathing used to find this
+        child.sub_pathing = parent.sub_pathing.clone();
+        child.sub_pathing.push((parent.enum_name.clone(), parent.path.clone()));
+        Some(child)
+    }
+
+    /// Match values together for the `Op::Match`.
+    /// 
+    /// This is purposely different from `Value::evaluate_equal`, as it specifies
+    /// the logic and relationships between Enum members and definitions.\
+    /// `Value::evaluate_equal` is otherwise used anyways.
+    fn match_value(subject: &Value, case: &Value) -> bool {
+        match (subject, case) {
+            // `case Direction`: any member of that enum, however deep or whichever reference it came through
+            (Value::EnumMember(m), Value::EnumDefinition(def)) =>
+                m.enum_name == def.identifier || m.sub_pathing.iter().any(|(e, _)| *e == def.identifier),
+            // `case Direction.North`: that member, or anything beneath it
+            (Value::EnumMember(m), Value::EnumMember(ancestor)) => m.is_within(ancestor),
+            // Everything else is ordinary equality. A pending possible gives Possible here, so it matches nothing
+            (s, c) => matches!(s.evaluate_equal(c), Value::Boolean(true)),
+        }
+    }
+
+    /// Looks up a member's enumerable by walking its path from the named enum definition.
+    /// Returns `None` if the enum or any part of the path is unavailable.
+    fn enum_member_enumerable(&self, enum_name: &str, path: &[String]) -> Option<i64> {
+        let structure = self.enums.get(enum_name)
+            .or_else(|| self.modules.values().find_map(|module| module.enums.get(enum_name)))?;
+        let (first, rest) = path.split_first()?;
+        let mut member = structure.enum_members.iter().find(|member| member.name == *first)?;
+
+        for name in rest {
+            member = member.sub_members.iter().find(|member| member.name == *name)?;
+        }
+
+        Some(member.enumerable)
+    }
+
+    /// Resolves `subject` to the direct member beneath `layer`'s parent on the same enum layer.
+    /// This lets nested subjects use their ancestor's enumerable in a range comparison.
+    fn enum_member_on_layer(&self, subject: &EnumMember, layer: &EnumMember) -> Option<i64> {
+        // Get pathing
+        let (_, parent_path) = layer.path.split_last()?;
+
+        let subject_path = if subject.enum_name == layer.enum_name
+            && subject.sub_pathing == layer.sub_pathing
+        {
+            // Same enum and sub-pathing -> copy the subject path
+            Some(subject.path.as_slice())
+        } else {
+            // Otherwise, find which sub-path member is on the same layer as `layer`
+            subject.sub_pathing.iter().enumerate().find_map(|(index, (enum_name, path))| {
+                (enum_name == &layer.enum_name
+                    && subject.sub_pathing[..index] == layer.sub_pathing)
+                    .then_some(path.as_slice())
+            })
+        }?;
+
+        // If the path is not within the parent path or it's smaller than the parent path
+        if !subject_path.starts_with(parent_path) || subject_path.len() <= parent_path.len() {
+            return None;
+        }
+
+        // Great, now we can get the enumerable values
+        let member_path = &subject_path[..parent_path.len() + 1];
+        self.enum_member_enumerable(&layer.enum_name, member_path)
+    }
+
+    /**
+    Find if a `subject` is within the given `lo` to `hi` range.
+
+    ```
+    assert!(match_range(
+        Value::Float(38), Value::Float(25.5), Value::Float(57.95)
+    ));
+    ```
+
+    ### Enums
+
+    This has special cases for Enum members too, relating the enumerable
+    values for that layer of enum members.
+
+    ```
+    let val = Value::EnumDefinition(EnumStructure {
+        "Difficulty",
+        vec![EnumMember {
+            "Easy", 0,
+            vec![EnumMember {
+                "Peaceful", 0, ..
+                },
+                EnumMember {
+                "Tutorial", 1, ..
+                },
+            ], ..
+            },
+            EnumMember {
+            "Mediocre", 1, ..
+            },
+            EnumMember {
+            "Hard", 2, ..
+            },
+            EnumMember {
+            "Extreme", 3, ..
+            },
+        ]
+    });
+
+    assert!(match_range(Value::EnumMember(val.enum_members[1]), Value::EnumMember(val.enum_members[0]), Value::EnumMember(val.enum_members[3])));
+    assert!(match_range(Value::EnumMember(val.enum_members[1]), Value::EnumMember(val.enum_members[1]), Value::EnumMember(val.enum_members[2])));
+    ```
+
+    ## Errors
+
+    When `lo` is greater than `hi`
+
+    ```
+    // 20 is the lo, and 15 the hi. An error as lo > hi
+    let error = match_range(
+        Value::Integer(18), Value::Integer(20), Value::Integer(15)
+    );
+    ```
+
+    This returns a runtime error if a range of enum members, where the lo and hi are
+    not on the same layer within the enum. This also prevents these enum members from
+    matching even if the enumerable value is the same (*as the layer is not the same*)
+
+    ```
+    // Cannot match a range where the lo and hi are on different layers of the enum
+    let error = match_range(
+        Value::EnumMember(val.enum_members[1]), Value::EnumMember(val.enum_members[0].sub_members[1]), Value::EnumMember(val.enum_members[2])
+    )
+    ```
+    */
+    fn match_range(&self, subject: &Value, lo: &Value, hi: &Value) -> Result<bool, RuntimeError> {
+        let err = |msg: &str| Err(RuntimeError::new(msg));
+
+        let result = match subject {
+            Value::Integer(i) => {
+
+                // Although `evaluate_relational` would be useful here, we want to error with invalid range kinds
+                match (lo, hi) {
+                    (Value::Integer(start), Value::Integer(end)) => if start > end {
+                        return err("Lower end in case range is higher than upper end");
+                    } else { start <= i && i <= end }
+                    (Value::Float(start), Value::Integer(end)) => if *start > *end as f64 {
+                        return err("Lower end in case range is higher than upper end");
+                    } else { *start <= *i as f64 && i <= end }
+                    (Value::Integer(start), Value::Float(end)) => if *start as f64 > *end {
+                        return err("Lower end in case range is higher than upper end");
+                    } else { start <= i && *i as f64 <= *end }
+                    (Value::Float(start), Value::Float(end)) => if start > end {
+                        return err("Lower end in case range is higher than upper end");
+                    } else { *start <= *i as f64 && *i as f64 <= *end }
+
+                    _ => { return err("Cannot match an integer with a non-numeric range"); }
+                }
+            }
+
+            Value::EnumMember(member) => {
+                let (Value::EnumMember(lower_member), Value::EnumMember(higher_member)) = (lo, hi) else {
+                    return err("Can only compare an enum member within the range of two other enum members");
+                };
+
+                // Helps find if two members are on the same layer or not
+                let same_layer = |left: &EnumMember, right: &EnumMember| {
+                    let (Some((_, left_parent)), Some((_, right_parent))) =
+                        (left.path.split_last(), right.path.split_last())
+                    else {
+                        return false;
+                    };
+
+                    left.enum_name == right.enum_name
+                        && left.sub_pathing == right.sub_pathing
+                        && left_parent == right_parent
+                };
+
+                if !same_layer(lower_member, higher_member) {
+                    return err("Enum members in a range must be from the same enum layer");
+                }
+                if lower_member.enumerable > higher_member.enumerable {
+                    return err("Lower end in case range is higher than upper end");
+                }
+
+                // NOW we are comparing the enumerables after that
+                self.enum_member_on_layer(member, lower_member)
+                    .is_some_and(|enumerable| {
+                        lower_member.enumerable <= enumerable
+                            && enumerable <= higher_member.enumerable
+                    })
+            }
+
+            _ => false
+        };
+        Ok(result)
     }
 
     pub fn eval_comparison(operation: &CompareOp, left: Value, right: Value) -> Value {
@@ -2552,7 +2821,7 @@ impl VirtualMachine {
     */
 
     /**
-        Adds two Values together. Values in this context is from crate::vm::Value.
+        Adds two Values together. Values in this context is from `crate::vm::Value`.
         This function also incorporates string concatenation as well.
         # Examples
 
@@ -3371,9 +3640,12 @@ impl VirtualMachine {
             },
 
             (MaxType::EnumType(t), Value::EnumDefinition(e)) => t == &e.identifier,
-            (MaxType::EnumType(t), Value::EnumMember(mem)) => t == &mem.enum_name,
+            (MaxType::EnumType(t), Value::EnumMember(mem)) => if let Some(sub) = mem.sub_pathing.first() {
+                t == &mem.enum_name || t == &sub.0
+            } else { t == &mem.enum_name }
 
             (MaxType::ObjectType(o), Value::ObjectDefinition(def)) => o == &def.identifier,
+            (MaxType::ObjectType(o), Value::ObjectLike(o_like)) => o == &o_like.borrow().definition.identifier,
 
             // These two are special!
             (MaxType::NoType, _) => true,
