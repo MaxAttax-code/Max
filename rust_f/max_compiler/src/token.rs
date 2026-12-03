@@ -53,13 +53,14 @@ pub enum TokenKind {
     This,
 
     Equals,
+    /// `==`
     Comparator,
 
     Plus,
     Minus,
     Multiply,
     Divide,
-    /// Aka the percentage sign, '%'
+    /// '%'
     Modulus,
 
     PlusEqual,
@@ -94,7 +95,7 @@ pub enum TokenKind {
     Greater,
     GreaterEqual,
 
-    /// Aka an Equals sign followed by Greater than, '=>'
+    /// '=>'
     EvaluateTo,
 }
 
