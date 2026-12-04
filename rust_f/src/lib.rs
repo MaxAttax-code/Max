@@ -367,7 +367,8 @@ pub struct TaskCallOperand {
     pub target: Option<String>, // This is an optional field for the library/target name
     pub name: String,
     pub argument_count: u64,
-    pub is_member_access: bool
+    pub has_instance_receiver: bool,
+    pub is_property_accessor: bool
 }
 
 
