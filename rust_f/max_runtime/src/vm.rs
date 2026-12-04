@@ -575,7 +575,7 @@ impl Value {
             Value::Lambda(..) => Some("LambdaType".into()),
 
             Value::EnumDefinition(enums) => Some("EnumType-".to_string() + &enums.identifier),
-            Value::EnumMember(memb) => Some(memb.enum_name.clone()),
+            Value::EnumMember(memb) => Some("EnumMemberType-".to_string() + &memb.enum_name),
 
             Value::ObjectDefinition(obj) => Some("ObjectType-".to_string() + &obj.identifier),
             Value::ObjectLike(obj) => Some(obj.borrow().definition.identifier.clone()),
@@ -2229,25 +2229,39 @@ impl VirtualMachine {
         let err = |msg: &str| Err(RuntimeError::new(msg));
 
         let result = match subject {
-            Value::Integer(i) => {
+            // Although `evaluate_relational` would be useful here, we want to error with invalid range kinds
+            Value::Integer(i) => match (lo, hi) {
+                (Value::Integer(start), Value::Integer(end)) => if start > end {
+                    return err("Lower end in case range is higher than upper end");
+                } else { start <= i && i <= end }
+                (Value::Float(start), Value::Integer(end)) => if *start > *end as f64 {
+                    return err("Lower end in case range is higher than upper end");
+                } else { *start <= *i as f64 && i <= end }
+                (Value::Integer(start), Value::Float(end)) => if *start as f64 > *end {
+                    return err("Lower end in case range is higher than upper end");
+                } else { start <= i && *i as f64 <= *end }
+                (Value::Float(start), Value::Float(end)) => if start > end {
+                    return err("Lower end in case range is higher than upper end");
+                } else { *start <= *i as f64 && *i as f64 <= *end }
 
-                // Although `evaluate_relational` would be useful here, we want to error with invalid range kinds
-                match (lo, hi) {
-                    (Value::Integer(start), Value::Integer(end)) => if start > end {
-                        return err("Lower end in case range is higher than upper end");
-                    } else { start <= i && i <= end }
-                    (Value::Float(start), Value::Integer(end)) => if *start > *end as f64 {
-                        return err("Lower end in case range is higher than upper end");
-                    } else { *start <= *i as f64 && i <= end }
-                    (Value::Integer(start), Value::Float(end)) => if *start as f64 > *end {
-                        return err("Lower end in case range is higher than upper end");
-                    } else { start <= i && *i as f64 <= *end }
-                    (Value::Float(start), Value::Float(end)) => if start > end {
-                        return err("Lower end in case range is higher than upper end");
-                    } else { *start <= *i as f64 && *i as f64 <= *end }
+                _ => { return err("Cannot match an integer with a non-numeric range"); }
+            }
+            
+            Value::Float(f) => match (lo, hi) {
+                (Value::Integer(start), Value::Integer(end)) => if start > end {
+                    return err("Lower end in case range is higher than upper end");
+                } else { *start as f64 <= *f && *f <= *end as f64 }
+                (Value::Float(start), Value::Integer(end)) => if *start > *end as f64 {
+                    return err("Lower end in case range is higher than upper end");
+                } else { start <= f && *f <= *end as f64 }
+                (Value::Integer(start), Value::Float(end)) => if *start as f64 > *end {
+                    return err("Lower end in case range is higher than upper end");
+                } else { *start as f64 <= *f && f <= end }
+                (Value::Float(start), Value::Float(end)) => if start > end {
+                    return err("Lower end in case range is higher than upper end");
+                } else { start <= f && f <= end }
 
-                    _ => { return err("Cannot match an integer with a non-numeric range"); }
-                }
+                _ => { return err("Cannot match a float with a non-numeric range"); }
             }
 
             Value::EnumMember(member) => {
@@ -3138,7 +3152,7 @@ impl VirtualMachine {
 
         // Catch Objects here. This MUST come before type inference to
         // prevent the native registry from getting involved
-        if call.target.is_none() && call.is_member_access {
+        if call.target.is_none() && call.has_instance_receiver {
             match args.first() {
                 Some(Value::ObjectDefinition(definition)) => {
                     let definition = Arc::clone(definition);
@@ -3172,18 +3186,24 @@ impl VirtualMachine {
 
         // If the targetted type was not resolved, instead look at the type of the first argument (i.e. it is always the 'self' value)
         // Oh, and btw, ONLY infer target type if this was explicitly invoked via dot syntax (member access)!
-        if target_type.is_none() && call.is_member_access && args.len() > 0 && args[0] != Value::Nil {
+        if target_type.is_none() && call.has_instance_receiver && args.len() > 0 && args[0] != Value::Nil {
             target_type = args[0].get_runtime_typename();
         }
 
         // Creating binding to not drop value whilst in use
         let binding = target_type.unwrap_or(String::new());
-        
-        // Convert to Option<&str>
-        let target_astr: Option<&str> = Some(binding.as_str());
+
+        // Convert to Option<&str>, None if empty binding
+        let target_astr: Option<&str> =
+            if binding.is_empty() { None }
+            else { Some(binding.as_str()) };
 
         // Own the task before invoking it, since invocation mutably borrows the VM while the registry lookup otherwise holds an immutable borrow of it.
         if let Some(task) = self.native_registry.attempt_get_task(target_astr, &call.name).cloned() {
+            if call.is_property_accessor {
+                panic!("Cannot access native task '{}' as a property", call.name);
+            }
+
             // Copy data out of the registry before mutably borrowing the VM.
             // Check arg vs param count is done inside invoke() for us, and so is param type checking!
 
@@ -3193,6 +3213,10 @@ impl VirtualMachine {
         }
 
         if let Some(prop) = self.native_registry.attempt_get_property(target_astr, &call.name).cloned() {
+            if !call.is_property_accessor {
+                panic!("Cannot access native property '{}' as a task", call.name);
+            }
+
             // Check if it's a static module we are addressing
             let is_static = self.native_registry.is_static_module(target_astr.unwrap_or("").to_string());
 
@@ -3224,6 +3248,9 @@ impl VirtualMachine {
                 if call.argument_count != 1 {
                     panic!("Coroutine instance tasks only require a 'self' parameter, which is automatically inputted");
                 }
+                if call.is_property_accessor {
+                    panic!("Coroutine instances have no properties");
+                }
 
                 let coroutine = match &args[0] {
                     Value::Coroutine(co) => Rc::clone(co),
@@ -3234,19 +3261,384 @@ impl VirtualMachine {
                 self.execute_coroutine_task(&coroutine, &call.name, ip, active_instr, control_transferred);
                 return Value::Nil;
             }
+            else if targettable.starts_with("EnumType") {
+                let enum_def = match &args[0] {
+                    e @ Value::EnumDefinition(_) => e,
+
+                    _ => panic!("Expected 'self' argumemt for an enum definition method call to be an enum definition")
+                };
+                let args_needed = self.get_enum_def_method_info(&call.name);
+                if args.len() != args_needed.0.len() + 1 {
+                    panic!("Enum definition method '{}' expected {} arguments, but got {} instead", call.name, args_needed.0.len() + 1, args.len())
+                }
+
+                let mut final_arguments: Vec<&Value> = vec![enum_def];
+                for i in 0..args_needed.0.len() {
+                    let type_needed = &args_needed.0[i];
+                    // i + 1 since we have to skip the enum definition argument
+                    let argument = &args[i + 1];
+                    VirtualMachine::ensure_compatibility(type_needed, argument);
+                    final_arguments.push(argument);
+                }
+
+                // Check!
+                if args_needed.1 != call.is_property_accessor {
+                    panic!("Invalid enum definition method; Method '{}' {} a property, but the accessor {}",
+                        call.name,
+                        if args_needed.1 { "is" } else { "is not" },
+                        if call.is_property_accessor { "is" } else { "is not" }
+                    );
+                }
+
+                return self.invoke_enum_def_task(final_arguments, &call.name);
+            }
+            else if targettable.starts_with("EnumMemberType") {
+                // This section just a copy of the Enum Definition part,
+                // but for enum members instead
+                let enum_def = match &args[0] {
+                    e @ Value::EnumMember(_) => e,
+
+                    _ => panic!("Expected 'self' argumemt for an enum member method call to be an enum member")
+                };
+                let args_needed = self.get_enum_member_method_info(&call.name);
+                if args.len() != args_needed.0.len() + 1 {
+                    panic!("Enum member method '{}' expected {} arguments, but got {} instead", call.name, args_needed.0.len() + 1, args.len())
+                }
+
+                let mut final_arguments: Vec<&Value> = vec![enum_def];
+                for i in 0..args_needed.0.len() {
+                    let type_needed = &args_needed.0[i];
+                    let argument = &args[i + 1];
+                    VirtualMachine::ensure_compatibility(type_needed, argument);
+                    final_arguments.push(argument);
+                }
+
+                if args_needed.1 != call.is_property_accessor {
+                    panic!("Invalid enum member accessing; Method '{}' {} a property, but the accessor {}",
+                        call.name,
+                        if args_needed.1 { "is" } else { "is not" },
+                        if call.is_property_accessor { "is" } else { "is not" }
+                    );
+                }
+
+                return self.invoke_enum_member_task(final_arguments, &call.name);
+            }
         }
 
         panic!("Native member '{}.{}' was not found.", target_astr.unwrap_or(""), call.name);
     }
 
+    /// Executes a coroutine task based on the given name. Coroutine tasks are able to change the
+    /// control flow and instructions of the VM.
+    /// 
+    /// Note that unlike the other native callers on specific types; This intakes an
+    /// `ip` (*instruction pointer*), `active_instr`, and the `control_transferred` boolean.
     pub fn execute_coroutine_task(&mut self, coroutine: &CoroutineHandle, method: &str, ip: &mut usize,
-                                    active_instr: &mut Arc<Vec<Op>>,
-                                    control_transferred: &mut bool)
-            {
+                                    active_instr: &mut Arc<Vec<Op>>, control_transferred: &mut bool)
+    {
         match method {
             "run" | "pause" | "cancel" | "terminate" => self.invoke_coroutine(coroutine, method, ip, active_instr, control_transferred),
 
             _ => panic!("Invalid coroutine method given, of name: {}", method)
+        }
+    }
+
+    pub fn invoke_enum_def_task(&mut self, arguments: Vec<&Value>, method: &str) -> Value {
+        match method {
+            "memberNames" => {
+                let [Value::EnumDefinition(enum_def)] = arguments.as_slice() else {
+                    panic!("Enum definition property 'memberNames' expects only a 'self' argument");
+                };
+
+                // Note that this only grabs the *first* layer member names
+                let members = &enum_def.enum_members;
+                let items: Vec<Value> = members.iter().map(|mem| Value::String(mem.name.clone())).collect();
+                let new_list = Value::new_list(Some(MaxType::EnumType(enum_def.identifier.clone())), items);
+                // Easy peezy!
+                new_list
+            }
+
+            "contains" => {
+                let [Value::EnumDefinition(enum_def), Value::String(name)] = arguments.as_slice() else {
+                    panic!("Enum definition task 'contains' expects a string name argument");
+                };
+
+                let members = &enum_def.enum_members;
+                let found = members.iter().any(|mem| &mem.name == name);
+                Value::Boolean(found)
+            }
+
+            "count" => {
+                let [Value::EnumDefinition(enum_def)] = arguments.as_slice() else {
+                    panic!("Enum definition property 'count' expects only a 'self' argument");
+                };
+                let member_count = enum_def.enum_members.len() as i64;
+                Value::Integer(member_count)
+            }
+
+            "countTotal" => {
+                let [Value::EnumDefinition(enum_def)] = arguments.as_slice() else {
+                    panic!("Enum definition property 'countTotal' expects only a 'self' argument");
+                };
+
+                // For the recursivity
+                // Sub members AND Sub enum references are counted!
+                fn members_count(vm: &mut VirtualMachine, member: &EnumMember) -> i64 {
+                    let mut this_count = member.sub_members.len() as i64;
+                    if let Some(reference) = &member.sub_enum_reference {
+                        if let Some(found) = Arc::clone(&vm.enums).get(reference) {
+                            this_count += found.enum_members.len() as i64;
+                            found.enum_members.iter().for_each(
+                                |sub| this_count += members_count(vm, sub)
+                            );
+                        } else {
+                            // Should be unreachable, since an invalid sub reference would be caught earlier
+                            unreachable!("Unknown sub-enum reference found: '{}'", reference);
+                        }
+                    }
+                    else {
+                        member.sub_members.iter().for_each(
+                            |sub| this_count += members_count(vm, sub)
+                        );
+                    }
+                    this_count
+                }
+
+                let mut member_count = enum_def.enum_members.len() as i64;
+                enum_def.enum_members.iter().for_each(
+                    |mem| member_count += members_count(self, mem)
+                );
+                Value::Integer(member_count)
+            }
+
+            "subMembersOf" => {
+                let [Value::EnumDefinition(enum_def), Value::String(name)] = arguments.as_slice() else {
+                    panic!("Enum definition task 'subMembersOf' expects a string name argument");
+                };
+
+                let members = &enum_def.enum_members;
+                let found_member = members.iter().find(|mem| &mem.name == name);
+                
+                if let Some(member) = found_member {
+                    let sub_members = &member.sub_members;
+                    let items: Vec<Value> = sub_members.iter().map(|sub| Value::EnumMember(sub.clone())).collect();
+                    if items.is_empty() {
+                        // Instead search for the reference
+                        if let Some(reference) = &member.sub_enum_reference {
+                            let found = self.enums.get(reference);
+                            if let Some(sub_ref) = found {
+                                let members = &sub_ref.enum_members;
+                                let items: Vec<Value> = members.iter().map(|sub| Value::EnumMember(sub.clone())).collect();
+                                if items.is_empty() {
+                                    Value::Nil
+                                } else {
+                                    // STRONG NOTE: The type of the list elements are the SUB-ENUM REFERENCE TYPE, not this current definition's!
+                                    let new_list = Value::new_list(Some(MaxType::EnumType(sub_ref.identifier.clone())), items);
+                                    new_list
+                                }
+                            } else {
+                                unreachable!("Unknown sub-enum reference given: '{}'", reference);
+                            }
+                        } else {
+                            Value::Nil
+                        }
+                    } else {
+                        let new_list = Value::new_list(Some(MaxType::EnumType(member.enum_name.clone())), items);
+                        new_list
+                    }
+                } else {
+                    // This method is safe, it never errors under normal circumstances
+                    Value::Nil
+                }
+            }
+
+            _ => unreachable!("Invalid enum definition method given: '{}'", method)
+        }
+    }
+
+    pub fn invoke_enum_member_task(&mut self, arguments: Vec<&Value>, method: &str) -> Value {
+        match method {
+            "enumerable" => {
+                let [Value::EnumMember(enum_mem)] = arguments.as_slice() else {
+                    panic!("Enum member property 'enumerable' expects only a 'self' argument");
+                };
+                let enumerable = enum_mem.enumerable;
+                Value::Integer(enumerable)
+            }
+
+            "parent" => {
+                let [Value::EnumMember(enum_mem)] = arguments.as_slice() else {
+                    panic!("Enum member property 'parent' expects only a 'self' argument");
+                };
+                let parent_name = enum_mem.enum_name.clone();
+                Value::String(parent_name)
+            }
+
+            "toString" => {
+                let [Value::EnumMember(enum_mem)] = arguments.as_slice() else {
+                    panic!("Enum member task 'toString' expects only a 'self' argument");
+                };
+                let name = enum_mem.name.clone();
+                Value::String(name)
+            }
+
+            "subMemberNames" => {
+                let [Value::EnumMember(enum_mem)] = arguments.as_slice() else {
+                    panic!("Enum member property 'subMemberNames' expects only a 'self' argument");
+                };
+
+                if let Some(reference) = &enum_mem.sub_enum_reference {
+                    let ref_found = self.enums.get(reference);
+                    if let Some(found) = ref_found {
+                        let members = &found.enum_members;
+                        let items: Vec<Value> = members.iter().map(|mem| Value::String(mem.name.clone())).collect();
+                        let new_list = Value::new_list(Some(MaxType::EnumType(found.identifier.clone())), items);
+                        new_list
+                    } else {
+                        unreachable!("Unknown sub-enum reference found: '{}'", reference);
+                    }
+                }
+                else {
+                    let members = &enum_mem.sub_members;
+                    let items: Vec<Value> = members.iter().map(|mem| Value::String(mem.name.clone())).collect();
+                    let new_list = Value::new_list(Some(MaxType::EnumType(enum_mem.enum_name.clone())), items);
+                    new_list
+                }
+            }
+
+            "hasSubMembers" => {
+                let [Value::EnumMember(enum_mem)] = arguments.as_slice() else {
+                    panic!("Enum member property 'hasSubMembers' expects only a 'self' argument");
+                };
+                let has_sub_members = !enum_mem.sub_members.is_empty() || enum_mem.sub_enum_reference.is_some();
+                Value::Boolean(has_sub_members)
+            }
+
+            "contains" => {
+                let [Value::EnumMember(enum_mem), Value::String(name)] = arguments.as_slice() else {
+                    panic!("Enum member task 'contains' expects a string name argument");
+                };
+
+                if let Some(reference) = &enum_mem.sub_enum_reference {
+                    let ref_found = self.enums.get(reference);
+                    if let Some(found) = ref_found {
+                        let members = &found.enum_members;
+                        let found = members.iter().any(|mem| &mem.name == name);
+                        Value::Boolean(found)
+                    } else {
+                        unreachable!("Unknown sub-enum reference found: '{}'", reference);
+                    }
+                }
+                else {
+                    let members = &enum_mem.sub_members;
+                    let found = members.iter().any(|mem| &mem.name == name);
+                    Value::Boolean(found)
+                }
+            }
+
+            "countSubs" => {
+                let [Value::EnumMember(enum_mem)] = arguments.as_slice() else {
+                    panic!("Enum member property 'count' expects only a 'self' argument");
+                };
+
+                // Turns that previous fn from the enum defs methods is pretty useful here too!
+                fn members_count(vm: &mut VirtualMachine, member: &EnumMember) -> i64 {
+                    let mut this_count = member.sub_members.len() as i64;
+                    if let Some(reference) = &member.sub_enum_reference {
+                        if let Some(found) = Arc::clone(&vm.enums).get(reference) {
+                            this_count += found.enum_members.len() as i64;
+                            found.enum_members.iter().for_each(
+                                |sub| this_count += members_count(vm, sub)
+                            );
+                        } else {
+                            unreachable!("Unknown sub-enum reference found: '{}'", reference);
+                        }
+                    }
+                    else {
+                        member.sub_members.iter().for_each(
+                            |sub| this_count += members_count(vm, sub)
+                        );
+                    }
+                    this_count
+                }
+
+                let members_count = members_count(self, enum_mem);
+
+                Value::Integer(members_count)
+            }
+
+            "subMembersOf" => {
+                let [Value::EnumMember(enum_mem), Value::String(name)] = arguments.as_slice() else {
+                    panic!("Enum member task 'subMembersOf' expects a string name argument");
+                };
+
+                let members = &enum_mem.sub_members;
+                let found_member = members.iter().find(|mem| &mem.name == name);
+                
+                if let Some(member) = found_member {
+                    let sub_members = &member.sub_members;
+                    let items: Vec<Value> = sub_members.iter().map(|sub| Value::EnumMember(sub.clone())).collect();
+                    if items.is_empty() {
+                        // Same operations as the enum definition side: Search through the sub-enum reference if found
+                        // when no sub members are found
+                        if let Some(reference) = &enum_mem.sub_enum_reference {
+                            let found = self.enums.get(reference);
+                            if let Some(sub_ref) = found {
+                                let members = &sub_ref.enum_members;
+                                let items: Vec<Value> = members.iter().map(|sub| Value::EnumMember(sub.clone())).collect();
+                                if items.is_empty() {
+                                    Value::Nil
+                                } else {
+                                    let new_list = Value::new_list(Some(MaxType::EnumType(sub_ref.identifier.clone())), items);
+                                    new_list
+                                }
+                            } else {
+                                unreachable!("Unknown sub-enum reference given: '{}'", reference);
+                            }
+                        } else {
+                            Value::Nil
+                        }
+                    } else {
+                        let new_list = Value::new_list(Some(MaxType::EnumType(member.enum_name.clone())), items);
+                        new_list
+                    }
+                } else {
+                    Value::Nil
+                }
+            }
+
+            _ => unreachable!("Invalid enum member method given: '{}'", method)
+        }
+    }
+
+    /// Given the enum definition method name, returns the required parameters
+    /// for the task and their types, and whether it's a property or not. The
+    /// Enum definition is always involved, so a 'self' method has no extra arguments.
+    pub fn get_enum_def_method_info(&mut self, method: &str) -> (Vec<MaxType>, bool) {
+        match method {
+            "memberNames" => (Vec::new(), true),
+            "contains" => (vec![MaxType::StringType], false),
+            "count" => (Vec::new(), true),
+            "countTotal" => (Vec::new(), true),
+            "subMembersOf" => (vec![MaxType::StringType], false),
+
+            _ => panic!("Unknown enum definition method name given: '{}'", method)
+        }
+    }
+
+    /// Directly identical to `get_enum_def_method_arity`, but for enum members instead.
+    pub fn get_enum_member_method_info(&mut self, method: &str) -> (Vec<MaxType>, bool) {
+        match method {
+            "enumerable" => (Vec::new(), true),
+            "parent" => (Vec::new(), true),
+            "countSubs" => (Vec::new(), true),
+            "toString" => (Vec::new(), false),
+            "contains" => (vec![MaxType::StringType], false),
+            "subMemberNames" => (Vec::new(), true),
+            "subMembersOf" => (vec![MaxType::StringType], false),
+            "hasSubMembers" => (Vec::new(), true),
+
+            _ => panic!("Unknown enum member method name given: '{}'", method)
         }
     }
 
