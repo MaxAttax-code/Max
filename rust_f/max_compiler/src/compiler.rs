@@ -1714,7 +1714,8 @@ impl<'a> Compiler<'a> {
             target,
             name: format!("{name}#emit"),
             argument_count: arity as u64,
-            is_member_access: false,
+            has_instance_receiver: false,
+            is_property_accessor: false,
         }));
         self.emit(bc::Op::Pop);
         Ok(())
@@ -1752,7 +1753,8 @@ impl<'a> Compiler<'a> {
                 target: None,
                 name: handler.task_name.clone(),
                 argument_count: handler.parameter_count as u64,
-                is_member_access: false,
+                has_instance_receiver: false,
+                is_property_accessor: false,
             }));
             self.emit(bc::Op::Pop); // a handler's Return pushes nil
             offset += handler.parameter_count;
@@ -1858,7 +1860,8 @@ impl<'a> Compiler<'a> {
                         target: Some(self.module_name.to_string()),
                         name: task.name.clone(),
                         argument_count: 0, // This is decided at runtime
-                        is_member_access: false,
+                        has_instance_receiver: false,
+                        is_property_accessor: false,
                     }));
                     self.emit(bc::Op::ReturnValue);
                     Ok(())
@@ -2011,7 +2014,8 @@ impl<'a> Compiler<'a> {
                             target: Some(target_name.clone()),
                             name: member.clone(),
                             argument_count: count,
-                            is_member_access: false,
+                            has_instance_receiver: false,
+                            is_property_accessor: false,
                         }));
                         return Ok(());
                     }
@@ -2043,7 +2047,8 @@ impl<'a> Compiler<'a> {
                 target: None,
                 name: member.clone(),
                 argument_count: count + 1, // + 'self'
-                is_member_access: true,
+                has_instance_receiver: true,
+                is_property_accessor: false,
             }));
             return Ok(());
         }
@@ -2268,7 +2273,8 @@ impl<'a> Compiler<'a> {
             target,
             name: name.clone(),
             argument_count,
-            is_member_access: false,
+            has_instance_receiver: false,
+            is_property_accessor: false,
         };
 
         // A lambda stored in a variable, or a task defined in this file
@@ -2682,7 +2688,8 @@ impl<'a> Compiler<'a> {
                 target: Some(name.clone()),
                 name: member.to_string(),
                 argument_count: 0,
-                is_member_access: false,
+                has_instance_receiver: false,
+                is_property_accessor: true,
             }));
             return Ok(());
         }
@@ -2702,7 +2709,8 @@ impl<'a> Compiler<'a> {
             target: None,
             name: member.to_string(),
             argument_count: 1,
-            is_member_access: true,
+            has_instance_receiver: true,
+            is_property_accessor: true,
         }));
         Ok(())
     }
