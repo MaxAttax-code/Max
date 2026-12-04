@@ -137,7 +137,7 @@ pub fn register_module(registry: &mut NativeRegistry) {
         NativeTask::new(
             "map",
             Some(ListType(None)),
-            vec![ParamSpec::required(ListType(None)), ParamSpec::required(TaskType(0))], // Please note the arity within 'TaskType' does not matter!
+            vec![ParamSpec::required(ListType(None)), ParamSpec::required(TaskType(1))],
             self::list_map,
             false
         ).doc("Maps each item in the list with the given lambda. This does not mutate it in-place")
@@ -148,7 +148,7 @@ pub fn register_module(registry: &mut NativeRegistry) {
         NativeTask::new(
             "filter",
             Some(ListType(None)),
-            vec![ParamSpec::required(ListType(None)), ParamSpec::required(TaskType(0))],
+            vec![ParamSpec::required(ListType(None)), ParamSpec::required(TaskType(1))],
             self::list_filter,
             false
         ).doc("Returns the list with all elements filtered by a given lambda. The lambda must return a boolean, where true means the item is preserved, and false means the item is thrown away")

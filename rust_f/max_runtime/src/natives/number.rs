@@ -37,7 +37,7 @@ pub fn register_module(registry: &mut NativeRegistry) {
         NativeTarget::Type("FloatType"),
         NativeTask::new(
             "toString",
-            Some(FloatType),
+            Some(StringType),
             vec![ParamSpec::required(FloatType)],
             self::number_to_string,
             false
@@ -48,7 +48,7 @@ pub fn register_module(registry: &mut NativeRegistry) {
         NativeTarget::Type("IntegerType"),
         NativeTask::new(
             "toString",
-            Some(IntegerType),
+            Some(StringType),
             vec![ParamSpec::required(IntegerType)],
             self::number_to_string,
             false
@@ -285,7 +285,7 @@ fn f64_decimal_places(val: &f64) -> i64 {
     let split = float_as_string.split('.');
     let parts: Vec<&str> = split.collect();
     // Now get the length of the fractional part (i.e. last index of the Vector)
-    let length: usize = parts.last().iter().len();
+    let length: usize = parts.last().map_or(0, |dec| dec.len());
 
     // If there IS a fractional part!
     // Because a float can be a value of e.g. 5, so no '.' exists there!
