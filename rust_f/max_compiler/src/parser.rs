@@ -159,7 +159,7 @@ impl Parser {
                 | K::Yield | K::While | K::For | K::Foreach | K::Do | K::Nil | K::As | K::Not
                 | K::And | K::Or | K::To | K::Step | K::Of | K::In | K::With
                 | K::Using | K::Enum | K::Modifier | K::Members | K::Break | K::Skip
-                | K::Match | K::Case
+                | K::Match | K::Case | K::FallThrough
         )
     }
 
@@ -170,7 +170,7 @@ impl Parser {
             K::Decl | K::Say | K::Def | K::IfBegin | K::Then
             | K::Elif | K::Else | K::Maybe | K::While | K::For
             | K::Foreach | K::Using | K::Enum | K::Match | K::Return
-            | K::Yield | K::Break | K::Skip | K::Emit
+            | K::Yield | K::Break | K::Skip | K::Emit | K::FallThrough
         )
     }
 
@@ -752,8 +752,13 @@ impl Parser {
                 self.pos += 1;
                 StatementKind::Skip
             },
+            K::FallThrough => {
+                self.pos += 1;
+                StatementKind::FallThrough
+            }
 
-            K::Identifier => self.parse_identifier_statement()?,
+            K::Identifier => self.parse_identifier_statement(false)?,
+            K::This => self.parse_identifier_statement(true)?,
             K::Enum => StatementKind::Enum(self.parse_enum()?),
 
             K::Return => {
@@ -829,13 +834,20 @@ impl Parser {
     }
 
     /// A statement starting with an identifier: an assignment or a bare task call
-    fn parse_identifier_statement(&mut self) -> Result<StatementKind, MaxDiagnostic> {
-        let target = self.expect::<&str>(K::Identifier, None)?;
+    fn parse_identifier_statement(&mut self, is_this: bool) -> Result<StatementKind, MaxDiagnostic> {
+        let target: Token;
+        if is_this {
+            // is this this?
+            target = self.expect::<&str>(K::This, None)?;
+        } else {
+            target = self.expect::<&str>(K::Identifier, None)?;
+        }
         let span = target.span;
         let name = target.value;
         // Start with 'this' or a normal variable
-        let start = if target.kind == K::This {
-            ExpressionKind::This } else {
+        let start = if is_this {
+            ExpressionKind::This
+        } else {
             ExpressionKind::Variable(name)
         };
         let target = self.parse_postfix(Expression::new(start, span))?;
@@ -1546,6 +1558,7 @@ impl Parser {
     /// A member may have `$ members ... conclude` (parsed recursively) or `$ OtherEnum`.
     fn parse_enum_members(&mut self) -> Result<Vec<EnumMember>, MaxDiagnostic> {
         let mut members = Vec::new();
+        // Always start at 0
         let mut enumerable = 0;
 
         while !self.check(K::ConcludeStatement) {
@@ -1555,6 +1568,29 @@ impl Parser {
 
             let mut sub_members = Vec::new();
             let mut sub_enum_reference = None;
+
+            // '=' comes first before the '$' 🤑
+            if self.eat(K::Equals) {
+                // MUST BE A POSITIVE INTEGER DIRECTLY
+                let expr = self.parse_factor()?;
+                // Why match? To provide more specific messages!
+                match &expr.kind {
+                    ExpressionKind::Integer(i) => if i.is_negative() {
+                        return Err(expr.span.error("negative-enumerable", "Member enumerables must be positive integers"));
+                    } else { enumerable = *i } // Nice!
+
+                    ExpressionKind::Float(_) => return Err(expr.span.error("float-enumerable", "Member enumerables must be positive integers")),
+                    // These are all simple factors, not entire expressions. So they get a simple message
+                    ExpressionKind::Boolean(_) | ExpressionKind::Possible | ExpressionKind::Nil | ExpressionKind::Str(_) |
+                    ExpressionKind::List(_) | ExpressionKind::Dictionary(_)
+                        => return Err(expr.span.error("non-integer-enumerable", "Member enumerables must be positive integers")),
+                    ExpressionKind::Variable(_) =>
+                        return Err(expr.span.error("variable-enumerable", "Member enumerables cannot be variables, but only an explicit positive integer")),
+                    
+                    // The rest are full expressions, which are strictly banned
+                    _ => return Err(expr.span.error("expression-enumerable", "Member enumerables cannot be expressions, but only an explicit positive integer"))
+                }
+            }
 
             if self.eat(K::Dollar) {
                 if self.eat(K::Members) {
@@ -1566,6 +1602,7 @@ impl Parser {
             }
 
             members.push(EnumMember { name, enumerable, sub_members, sub_enum_reference, span });
+            // Naturally always +1, even after being changed. So the next member, after the previous member was set to 10, is 11
             enumerable += 1;
 
             if !self.eat(K::Comma) {

@@ -144,20 +144,8 @@ pub struct SymbolTable {
 }
 
 impl SymbolTable {
-    /// Builds a module's exported declarations and analyzes task return provenance.
-    /// The provenance is the original state the task return was in. Once it is found
-    /// that the task returns
-    ///
-    /// `dependencies` and `symbols` let the analysis follow task calls into imported modules.
-    pub fn from_statements(
-        module_name: &str,
-        statements: &[Statement],
-        dependencies: &[String],
-        symbols: &HashMap<String, SymbolTable>,
-    ) -> Self {
+    pub fn exports(statements: &[Statement]) -> HashMap<String, SymbolInfo> {
         let mut contents = HashMap::new();
-        // Our monic returns come from this very important fn
-        let monic_returns = monic_returning_tasks(statements, dependencies, symbols);
 
         for statement in statements {
             match &statement.kind {
@@ -187,7 +175,32 @@ impl SymbolTable {
             }
         }
 
-        SymbolTable { module_name: module_name.to_string(), contents, monic_returns }
+        contents
+    }
+
+    /// Builds a module's exported declarations and analyzes task return provenance.
+    /// The provenance is the original state the task return was in. Once it is found
+    /// that the task returns. See `exported_info()` for how the statements are transformed
+    /// into a `HashMap<String, SymbolInfo>` 
+    ///
+    /// `dependencies` and `symbols` let the analysis follow task calls into imported modules.
+    pub fn from_statements(
+        module_name: &str,
+        statements: &[Statement],
+        dependencies: &[String],
+        symbols: &HashMap<String, SymbolTable>,
+    ) -> Self {
+        // Our monic returns come from this very important fn
+        let monic_returns = monic_returning_tasks(statements, dependencies, symbols);
+        let contents = Self::exports(statements);
+        Self { module_name: module_name.to_string(), contents, monic_returns }
+    }
+
+    /// Builds this akin to `from_statements()`, however no dependencies or symbol map is required
+    /// as this does leaves `monic_returns` empty (monic returns are *not* needed for completion)
+    pub fn completion_statements(module_name: &str, statements: &[Statement]) -> Self {
+        let contents = Self::exports(statements);
+        Self { module_name: module_name.to_string(), contents, monic_returns: HashMap::new() }
     }
 }
 
@@ -315,22 +328,30 @@ impl ObjectLikeSignature {
 }
 
 /// The Jump Kind of a jump.
-/// Loops allow break or skip.
-/// Match only allows break
+/// Loop allows break or skip.
+/// Match only allows break.
+/// Case is specific to `fallthrough`, but don't allow it when it is a binding pattern or the last case
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum JumpKind { Loop, Match }
+enum JumpKind {
+    Loop { break_depth: usize, skip_depth: usize },
+    Match { break_depth: usize },
+    Case {
+        fall_through_depth: usize,
+        has_next_case: bool,
+        next_is_binding: bool,
+    }
+}
 
 /// Gives context as to what a statements jumps lead to
 struct JumpContext {
+    /// The jump kind, which also holds the depth of the respective jumps
     kind: JumpKind,
-    /// Runtime scope depth at the point a `break` lands
-    break_depth: usize,
-    /// Runtime scope depth at the point a `skip` lands. Specific to loops
-    skip_depth: usize,
     /// Each position a break is in
     break_jumps: Vec<usize>,
     /// Each position a skip is in
     skip_jumps: Vec<usize>,
+    /// Each positiom a fallthrough is in
+    fall_through_jumps: Vec<usize>
 }
 
 /// What an enum expression statically refers to.
@@ -619,9 +640,9 @@ impl<'a> Compiler<'a> {
 
     /// Pushes a new `JumpContext` in, with the given `break_depth` and `skip_depth`.
     /// The `break_jumps` and `skip_jumps` are started as empty `Vec`
-    fn push_jump_context(&mut self, kind: JumpKind, break_depth: usize, skip_depth: usize) {
+    fn push_jump_context(&mut self, kind: JumpKind) {
         self.jump_contexts.push(JumpContext {
-            kind, break_depth, skip_depth, break_jumps: Vec::new(), skip_jumps: Vec::new(),
+            kind, break_jumps: Vec::new(), skip_jumps: Vec::new(), fall_through_jumps: Vec::new()
         });
     }
 
@@ -633,17 +654,24 @@ impl<'a> Compiler<'a> {
     /// Compiles a `break` by closing all scopes up to `break_depth` of the last `JumpContext` in `jump_contexts`
     fn compile_break(&mut self, span: Span) -> Result<(), MaxDiagnostic> {
         // Smart checking by seeing if the break depth in the last jump context exists
-        let Some(target) = self.jump_contexts.last().map(|c| c.break_depth) else {
+        // (Only Cases don't break)
+        let Some(index) = self.jump_contexts.iter().rposition(|c| !matches!(c.kind, JumpKind::Case { .. }))
+        else {
             return Err(error(span, "break-outside-loop", "'break' can only be used inside a loop or a match statement"));
+        };
+        let depth = match &self.jump_contexts[index].kind {
+            JumpKind::Loop { break_depth, .. } => break_depth,
+            JumpKind::Match { break_depth } => break_depth,
+            _ => unreachable!("Only loops and match statements allow a break")
         };
 
         // Close every scope opened since the target, then leave
-        for _ in 0..self.variable_scopes.len() - target {
+        for _ in 0..self.variable_scopes.len() - *depth {
             self.emit(bc::Op::ExitScope);
         }
         // Leap into action! Or actually out of action. Quick! Make a 'break' for it!
         let jump = self.emit_jump(bc::Op::Jump);
-        self.jump_contexts.last_mut().unwrap().break_jumps.push(jump);
+        self.jump_contexts[index].break_jumps.push(jump);
         Ok(())
     }
 
@@ -652,17 +680,60 @@ impl<'a> Compiler<'a> {
     fn compile_skip(&mut self, span: Span) -> Result<(), MaxDiagnostic> {
         // A match is stepped over: `skip` belongs to the nearest enclosing loop, so matches are just totally done for!
         // Yes, keep in mind using `rposition` means we don't just check one position in the contexts!
-        let Some(index) = self.jump_contexts.iter().rposition(|c| c.kind == JumpKind::Loop) else {
+        let Some(index) = self.jump_contexts.iter().rposition(|c| matches!(c.kind, JumpKind::Loop { .. }))
+        else {
             return Err(error(span, "skip-outside-loop", "'skip' can only be used inside a loop"));
+        };
+        let depth = match &self.jump_contexts[index].kind {
+            JumpKind::Loop { skip_depth, .. } => skip_depth,
+            _ => unreachable!("Only loops allow a skip")
         };
 
         // Close the blowin scopes...
-        for _ in 0..self.variable_scopes.len() - self.jump_contexts[index].skip_depth {
+        for _ in 0..self.variable_scopes.len() - depth {
             self.emit(bc::Op::ExitScope);
         }
         // This time we ARE jumping into action!
         let jump = self.emit_jump(bc::Op::Jump);
         self.jump_contexts[index].skip_jumps.push(jump);
+        Ok(())
+    }
+
+    fn compile_fallthrough(&mut self, span: Span) -> Result<(), MaxDiagnostic> {
+        let Some(index) = self.jump_contexts.iter().rposition(|context| {
+            matches!(context.kind, JumpKind::Case { .. } | JumpKind::Match { .. })
+        }) else {
+            return Err(
+                error(span,
+                    "fallthrough-outside-match",
+                    "'fallthrough' can only be used inside a match statement's cases, except the default case"
+                )
+            )
+        };
+        match &self.jump_contexts[index].kind {
+            // We allow Match Jump only to match them seperately
+            JumpKind::Match { .. } => {
+                return Err(error(span, "fallthrough-outside-match", "'fallthrough' can only be used inside a match statement's cases, except the default case"));
+            }
+            // Fallthrough -> end = error
+            JumpKind::Case { has_next_case: false, .. } => {
+                return Err(error(span, "fallthrough-without-next-case", "Cannot fall through from the last case"));
+            }
+            // Fallthrough -> binding = error
+            JumpKind::Case { next_is_binding: true, .. } => {
+                return Err(error(span, "fallthrough-to-binding-pattern", "Cannot fallthrough to a binding pattern case"));
+            }
+            // Fallthrough -> case = Ok!
+            JumpKind::Case { fall_through_depth, .. } => {
+                for _ in 0..self.variable_scopes.len() - *fall_through_depth {
+                    self.emit(bc::Op::ExitScope);
+                }
+            }
+            JumpKind::Loop { .. } => unreachable!("The nearest match context cannot be a loop"),
+        }
+        // Now we *attempt* to jump into the next case
+        let jump = self.emit_jump(bc::Op::Jump);
+        self.jump_contexts[index].fall_through_jumps.push(jump);
         Ok(())
     }
 
@@ -1160,6 +1231,7 @@ impl<'a> Compiler<'a> {
             // These don't need operands as they just signal the compiler to do something
             StatementKind::Break => self.compile_break(statement.span)?,
             StatementKind::Skip => self.compile_skip(statement.span)?,
+            StatementKind::FallThrough => self.compile_fallthrough(statement.span)?,
 
             StatementKind::Expression(expression) => {
                 self.compile_expression(expression)?;
@@ -1238,18 +1310,29 @@ impl<'a> Compiler<'a> {
                 self.emit(bc::Op::Update(bc::UpdateOperand { name: name.clone(), operation }));
             }
 
-            // Member accessing `this`!
-            ExpressionKind::MemberAccess { target, member }
-            if matches!(target.kind, ExpressionKind::This) => {
-                // Playing checkers, haha
-                self.check_this(target.span)?;
-                self.check_this_member(member, MemberKind::Field, target.span)?;
-                
-                self.compile_expression(&assignment.value)?;
-                self.emit(bc::Op::Update(bc::UpdateOperand {
-                    name: member.clone(),
-                    operation
-                }));
+            ExpressionKind::MemberAccess { target, member } => {
+                // Member accessing `this`!
+                if matches!(target.kind, ExpressionKind::This) {
+                    // Playing checkers, haha
+                    self.check_this(target.span)?;
+                    self.check_this_member(member, MemberKind::Field, target.span)?;
+                    
+                    self.compile_expression(&assignment.value)?;
+                    self.emit(bc::Op::Update(bc::UpdateOperand {
+                        name: member.clone(),
+                        operation
+                    }));
+                } else {
+                    // Otherwise compile member access
+                    // Parser guarantees that only member accessing names are being accessed, not tasks or indexes
+                    self.compile_member_access(target, member, assignment.target.span)?;
+                    
+                    self.compile_expression(&assignment.value)?;
+                    self.emit(bc::Op::Update(bc::UpdateOperand {
+                        name: member.clone(),
+                        operation
+                    }));
+                }
             }
 
             ExpressionKind::Index { target, index } => {
@@ -1319,7 +1402,7 @@ impl<'a> Compiler<'a> {
         self.compile_expression(&statement.condition)?;
         let exit_jump = self.emit_jump(bc::Op::JumpIfFalse);
 
-        self.push_jump_context(JumpKind::Loop, depth, depth);
+        self.push_jump_context(JumpKind::Loop { break_depth: depth, skip_depth: depth });
         self.compile_scoped_block(&statement.body)?;
         let context = self.pop_jump_context();
 
@@ -1384,7 +1467,7 @@ impl<'a> Compiler<'a> {
         self.patch_jump(body_jump, body_start);
 
         // Our loop depth allows the compiler to exit the compiler scope *before* having to exit via a break
-        self.push_jump_context(JumpKind::Loop, loop_depth, loop_depth);
+        self.push_jump_context(JumpKind::Loop { break_depth: loop_depth, skip_depth: loop_depth });
         self.compile_scoped_block(&statement.body)?;
         let context = self.pop_jump_context();
         let increment_start = self.ops.len();
@@ -1460,7 +1543,7 @@ impl<'a> Compiler<'a> {
         }));
         let exit_jump = self.emit_jump(bc::Op::JumpIfFalse);
 
-        self.push_jump_context(JumpKind::Loop, loop_depth, loop_depth);
+        self.push_jump_context(JumpKind::Loop { break_depth: loop_depth, skip_depth: loop_depth });
         // Each iteration gets its own scope, so `declare` inside the body works every time
         self.compile_scoped_block(&statement.body)?;
         let context = self.pop_jump_context();
@@ -1478,32 +1561,13 @@ impl<'a> Compiler<'a> {
 
     fn compile_match(&mut self, statement: &MatchStatement) -> Result<(), MaxDiagnostic> {
         /*
-            Our match design is very similar to C#:
+            Our match design is similar to C#:
              - Evaluate the subject once, so `match next() then` doesn't call it once per case (aka, one evaluated value to match against)
              - Check through cases. Once a case is matched, go through it's body
-             - If the case has NO break, fall through to next cases body, and the next if there is further no break
+             - If the case has NO fallthrough, then simply end.
              - If a break is reached, end the matching or fallthroughs
              - If no match is made and an 'else' exists, go through that instead
-             * The else is run too if no break from the other cases are hit!
         */
-
-        // First, ensure that all cases with binding patterns cannot be fallen through to
-        for i in 0..statement.cases.len() {
-            let case = &statement.cases[i];
-            if let Some(index) = i.checked_sub(1) {
-                let previous_case = &statement.cases.get(index);
-                // Previous case exists -> Pattern is a Type pattern (alone) -> Type pattern has a binding
-                if let Some(previous_case) = previous_case
-                    && let [Spanned { node, span }] = case.conditions.as_slice()
-                    && let Pattern::Type { binding, .. } = node
-                    && binding.is_some()
-                {
-                    if !Compiler::always_exits(&previous_case.body) {
-                        return Err(span.error("fall-through-binding-case", "Cannot let a case fall-through to a binding pattern"));
-                    }
-                }
-            }
-        }
 
         let slot = self.ctx.alloc_slot();
         self.compile_expression(&statement.condition)?;
@@ -1516,7 +1580,7 @@ impl<'a> Compiler<'a> {
 
         let depth = self.variable_scopes.len();
         // `Match` JumpKind specifically!
-        self.push_jump_context(JumpKind::Match, depth, depth);
+        self.push_jump_context(JumpKind::Match { break_depth: depth });
 
         // 1. Tests: a match jumps to its body
         let mut body_jumps: Vec<Vec<usize>> = Vec::new();
@@ -1536,28 +1600,42 @@ impl<'a> Compiler<'a> {
         // Nothing matched: step over every case body
         let to_default = self.emit_jump(bc::Op::Jump);
 
-        // 2. Bodies, in order. With no jump between them, a body without `break` runs into the next
-        for (case, hits) in statement.cases.iter().zip(body_jumps) {
-            let start = self.ops.len();
-            for jump in hits {self.patch_jump(jump, start) }
-            self.compile_case_body(&case, slot)?;
+        let mut skip_case_jumps = Vec::new();
+
+        for (case_index, (case, hits)) in statement.cases.iter().zip(body_jumps).enumerate() {
+            let case_start = self.ops.len();
+            for jump in hits { self.patch_jump(jump, case_start) }
+            // Get the NEXT cases info!
+            let next_case = statement.cases.get(case_index + 1);
+            let next_is_binding = next_case.is_some_and(|next| {
+                matches!(next.conditions.as_slice(), [Spanned { node: Pattern::Type { binding: Some(_), .. }, .. }])
+            });
+            self.compile_case_body(&case, slot, next_case.is_some(), next_is_binding)?;
+
+            // Normal completion **leaves** the match; explicit fallthrough enters the next body.
+            skip_case_jumps.push(self.emit_jump(bc::Op::Jump));
+            let fall_through_context = self.pop_jump_context();
+            for jump in fall_through_context.fall_through_jumps { self.patch_jump(jump, self.ops.len()); }
         }
 
-        // 3. The default 'else'
         let default_start = self.ops.len();
         self.patch_jump(to_default, default_start);
         if let Some(default) = &statement.default {
             self.compile_scoped_block(default)?;
+            // No fall throughs in an else block!
         }
 
-        let context = self.pop_jump_context();
         let end = self.ops.len();
+        for jump in skip_case_jumps { self.patch_jump(jump, end); }
+        let context = self.pop_jump_context();
+
         // Patch all breaks. We don't do skips in matches, boy
         for jump in context.break_jumps { self.patch_jump(jump, end); }
         Ok(())
     }
 
-    fn compile_case_body(&mut self, case: &Case, slot: u64) -> Result<(), MaxDiagnostic> {
+    fn compile_case_body(&mut self, case: &Case, slot: u64, has_next_case: bool, next_is_binding: bool) -> Result<(), MaxDiagnostic> {
+        let fall_through_depth = self.variable_scopes.len();
         self.emit(bc::Op::EnterScope);
         self.enter_compiler_scope();
 
@@ -1566,6 +1644,7 @@ impl<'a> Compiler<'a> {
         if let [Spanned { node, span}] = case.conditions.as_slice()
             && let Pattern::Type { r#type, binding: Some(name) } = node
         {
+            self.push_jump_context(JumpKind::Case { fall_through_depth, has_next_case, next_is_binding });
             if self.has_duplicate_naming(name) {
                 return Err(error(*span, "duplicate-binding",
                     format!("Invalid binding; A variable named '{name}' already exists.")));
@@ -1579,6 +1658,8 @@ impl<'a> Compiler<'a> {
                 name: name.clone(), modifiers: bc::Modifiers::e_new(),
                 max_type: Some(max_type), resort_value: None,
             }));
+        } else {
+            self.push_jump_context(JumpKind::Case { fall_through_depth, has_next_case, next_is_binding });
         }
         self.compile_statements(&case.body)?;
         self.emit(bc::Op::ExitScope);
@@ -1613,26 +1694,6 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(())
-    }
-
-    /// Ensures a given body always exits one way or another, through a `break`,
-    /// `skip` or `return`.
-    /// 
-    /// If statements and Match statements at the end are also checked, as they are
-    /// the only statements with branches.
-    fn always_exits(body: &[Statement]) -> bool {
-        match body.last().map(|s| &s.kind) {
-            Some(StatementKind::Break | StatementKind::Skip | StatementKind::Return(_)) => true,
-            Some(StatementKind::If(i)) => !i.else_block.is_empty()
-                && Compiler::always_exits(&i.first.body)
-                && i.elifs.iter().all(|b| Compiler::always_exits(&b.body))
-                && Compiler::always_exits(&i.maybe_block)
-                && Compiler::always_exits(&i.else_block),
-            Some(StatementKind::Match(m)) => m.default.is_some()
-                && m.cases.iter().all(|case| Compiler::always_exits(&case.body)),
-            
-            _ => false,
-        }
     }
 
     fn compile_return(&mut self, value: Option<&Expression>, span: Span) -> Result<(), MaxDiagnostic> {
@@ -2661,7 +2722,11 @@ impl<'a> Compiler<'a> {
             }
 
             ExpressionKind::Callable { callee, arguments } => self.determine_caller(callee, arguments)?,
-            ExpressionKind::This => self.check_this(expression.span)?,
+            ExpressionKind::This => {
+                self.check_this(expression.span)?;
+                // When in an instance task, 'this' is binded to the current object instance
+                self.emit(bc::Op::Load("this".to_string()));
+            },
 
             ExpressionKind::Lambda(lambda) => self.compile_lambda(lambda, expression.span)?,
         }
@@ -2811,14 +2876,14 @@ impl<'a> Compiler<'a> {
     /// Checks for if a 'this' expression is valid. This is connected to the
     /// Compiler's `model_context`. No model context or if the context is not
     /// inside an instance task (`!in_instance_task`) means 'this' is invalid.
-    fn check_this(&self, span: Span) -> Result<(), MaxDiagnostic> {
+    fn check_this(&self, span: Span) -> Result<ModelContext, MaxDiagnostic> {
         match &self.model_context {
             None => Err(error(span, "this-outside-object", "'this' can only be used inside an object's instance tasks")),
             
             Some(c) if !c.in_instance_task => Err(error(span, "this-in-static-context",
                 "'this' cannot be used inside static tasks or object initialisers")),
             
-            Some(_) => Ok(()),
+            Some(c) => Ok(c.clone()),
         }
     }
 
