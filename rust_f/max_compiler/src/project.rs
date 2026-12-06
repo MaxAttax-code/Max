@@ -292,7 +292,7 @@ fn parse_sources(sources: Vec<SourceFile>, diags: &mut FileDiagnostics) -> Resul
         let tokens = match Lexer::new(&source.text).tokenise() {
             Ok(tokens) => tokens,
             Err(d) => {
-                diags.entry(source.path.clone()).or_default().push(d);
+                diags.entry(source.path.clone()).or_default().extend(d);
                 parsed.push(ParsedFile::failed(module, source.path, origin));
                 continue;
             }
