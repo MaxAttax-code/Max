@@ -357,9 +357,6 @@ fn infer(expr: &Expression, known: &[Symbol], locals: ScopeLocals) -> MemberTy {
             // Get the chain or get out!
             let Some(chain) = flatten_chain(expr) else { return MemberTy::Unknown; };
 
-            // Check for modules, since module accessing always leads to inner member-access
-            
-
             // Declared vars always come first!
             let mut path = match known.iter().rev().find(|s| s.name == chain[0]) {
                 Some(Symbol {
