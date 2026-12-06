@@ -1,16 +1,12 @@
 mod convert;
+mod documents;
 mod completion;
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, sync::{Arc, OnceLock}};
 
 use max_runtime::natives::NativeRegistry;
 use max_compiler::{
-    project::{compile_project_with_overlay, normalise},
-    compiler::NativeNames,
-    error::{MaxDiagnostic, Severity},
-    naming::Casing,
-    token::TokenKind as K,
-    lexer::Lexer
+    compiler::NativeNames, error::{MaxDiagnostic, Severity}, lexer::Lexer, naming::Casing, project::{compile_project_with_overlay, normalise}, token::TokenKind as K
 };
 
 use convert::*;
@@ -25,20 +21,16 @@ use tower_lsp::{
     lsp_types::*
 };
 
-/// Holds the necessary info of a text document
-struct Document {
-    uri: Url,
-    text: String,
-    version: i32
-}
+use crate::documents::{Document, ModuleCache};
 
 struct Backend {
     client: Client,
     /// Currently *open* documents
-    documents: RwLock<HashMap<Url, Document>>,
+    documents: RwLock<HashMap<Url, Arc<Document>>>,
     /// Root of the documents dir
     root: RwLock<Option<PathBuf>>,
-    registry: NativeRegistry
+    registry: Arc<NativeRegistry>,
+    modules: OnceLock<Arc<ModuleCache>>
 }
 
 #[tower_lsp::async_trait]
@@ -54,6 +46,10 @@ impl LanguageServer for Backend {
                     .and_then(|folders| folders.into_iter().next())
                     .and_then(|folder| folder.uri.to_file_path().ok())
             });
+        if let Some(root) = &root {
+            // Currently, just the `src` and the `library`
+            let _ = self.modules.set(Arc::new(ModuleCache::new(vec![root.join("src"), root.join("library")])));
+        }
         *self.root.write().await = root;
 
         Ok(InitializeResult {
@@ -104,12 +100,12 @@ impl LanguageServer for Backend {
         let uri = document.uri.clone();
 
         self.documents.write().await.insert(
-            uri.clone(),
-            Document {
-                uri,
+            uri,
+            Arc::new(Document {
+                analysis: OnceLock::new(),
                 text: document.text,
                 version: document.version,
-            },
+            }),
         );
 
         self.analyze_document(&document.uri).await;
@@ -122,9 +118,12 @@ impl LanguageServer for Backend {
         let uri = params.text_document.uri.clone();
 
         if let Some(change) = params.content_changes.into_iter().last() {
-            if let Some(document) = self.documents.write().await.get_mut(&uri) {
-                document.text = change.text;
-                document.version = params.text_document.version;
+            if self.documents.write().await.contains_key(&uri) {
+                self.documents.write().await.insert(uri.clone(), Arc::new(Document {
+                    analysis: OnceLock::new(),
+                    text: change.text,
+                    version: params.text_document.version,
+                }));
             }
         }
 
@@ -157,7 +156,7 @@ impl LanguageServer for Backend {
         
         // Nice little helper to speed this up!
         let mut push_quick_fix = |diag: &Diagnostic, title: String, fix_kind: FixKind| {
-            let quick_fix = quick_fix(&uri, &docs, diag, title, fix_kind);
+            let quick_fix = quick_fix(&uri, &*docs, diag, title, fix_kind);
             if let Some(fixable) = quick_fix {
                 actions.push(fixable);
             }
@@ -210,10 +209,23 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position.text_document.uri;
         let pos = params.text_document_position.position;
 
-        let docs = self.documents.read().await;
-        let Some(doc) = docs.get(&uri) else { return Ok(None); };
+        let (doc, open) = {
+            let docs = self.documents.read().await;
+            let open: HashMap<PathBuf, Arc<Document>> = docs.iter()
+                .filter_map(
+                    |(url, doc)|
+                    url.to_file_path().ok().map(
+                        |path| (normalise(&path), Arc::clone(doc))
+                    )
+                )
+            .collect();
+            (docs.get(&uri).cloned(), open)
+        };
+        let (Some(doc), Some(modules)) = (doc, self.modules.get().cloned()) else { return Ok(None) };
+        let registry = Arc::clone(&self.registry);
 
-        let items = completion::complete(&doc.text, pos, &self.registry);
+        let items = tokio::task::spawn_blocking(move || crate::completion::complete(&doc, pos, &registry, &modules, &open))
+            .await.unwrap_or_default();
         Ok((!items.is_empty()).then(|| CompletionResponse::Array(items)))
     }
 
@@ -246,7 +258,7 @@ fn occurrences(text: &str, name: &str) -> Vec<Range> {
 
 impl Backend {
     pub fn new(client: Client) -> Self {
-        Backend { client, documents: RwLock::new(HashMap::new()), root: RwLock::new(None), registry: NativeRegistry::new() }
+        Backend { client, documents: RwLock::new(HashMap::new()), root: RwLock::new(None), registry: Arc::new(NativeRegistry::new()), modules: OnceLock::new() }
     }
 
     async fn analyze_document(&self, _changed: &Url) {
@@ -260,11 +272,11 @@ impl Backend {
 
         let mut url_for: HashMap<PathBuf, Url> = HashMap::new();
         let mut overlay: HashMap<PathBuf, String> = HashMap::new();
-        for doc in self.documents.read().await.values() {
-            if let Ok(path) = doc.uri.to_file_path() {
+        for (uri, doc) in self.documents.read().await.iter() {
+            if let Ok(path) = uri.to_file_path() {
                 let key = normalise(&path);
                 // Collect the relation of PathBufs and Urls
-                url_for.insert(key.clone(), doc.uri.clone());
+                url_for.insert(key.clone(), uri.clone());
                 // As well as the Text in the doc of the PathBuf
                 overlay.insert(key, doc.text.clone());
             }
@@ -286,8 +298,8 @@ impl Backend {
             )
         }).await;
 
-        let open: Vec<(Url, i32, String)> = self.documents.read().await
-            .values().map(|d| (d.uri.clone(), d.version, d.text.clone())).collect();
+        let open: Vec<(Url, i32, String)> = self.documents.read().await.iter()
+            .map(|(uri, doc)| (uri.clone(), doc.version, doc.text.clone())).collect();
         let mut by_file: HashMap<Url, Vec<Diagnostic>> = HashMap::new();
         match result {
             Ok(Ok(analysis)) => {
