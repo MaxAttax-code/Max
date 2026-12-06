@@ -193,7 +193,7 @@ impl ObjectLikeInstance {
     fn deep_copy(&self) -> ObjectLikeInstance {
         // Rebuild the cells, as cloning a `VariableEntry` would share them
         let fields = self.fields.iter().map(|(name, entry)| {
-            let value = entry.value.borrow().copy_on_store();   // nested structs copy, nested objects stay shared
+            let value = entry.value.borrow().copy_on_store();   // Nested structs copy, nested objects stay shared. Epic right?
             (name.clone(), VariableEntry::new(value, entry.modifiers, entry.max_type.clone(), entry.resort_value.clone()))
         }).collect();
         ObjectLikeInstance { definition: Arc::clone(&self.definition), fields: Arc::new(fields) }
@@ -3125,6 +3125,9 @@ impl VirtualMachine {
         // [`statics`] for every call, then [`this`][`fields`] for instance calls. The params come last
         let mut extra = vec![self.static_scope(definition)];
         if let Some(handle) = &instance {
+            // VERY IMPORTANT NOTE!!!
+            // Since 'this' is pushed into the current method's scopes, and binded as the object instance
+            // 'this' bare alone already references the instance as a result!
             extra.push(Arc::new(HashMap::from([(String::from("this"), VariableEntry::new(
                 Value::ObjectLike(Rc::clone(handle)), Modifiers { fixed: true, ..Modifiers::e_new() }, None, None))])));
             extra.push(Arc::clone(&handle.borrow().fields));
