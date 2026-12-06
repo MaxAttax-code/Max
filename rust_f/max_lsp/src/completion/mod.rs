@@ -20,14 +20,15 @@
 //! decision. The scope needs the whole document, because variables are declared on earlier lines,
 //! and it uses the parser's error recovery so one bad statement only costs that statement.
 
-use std::{collections::HashSet, sync::LazyLock};
+use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::{Arc, LazyLock}};
 
+use max_compiler::ast::{EnumMember, ObjectLikeDefinition};
 use max_runtime::natives::NativeRegistry;
 use tower_lsp::lsp_types::{CompletionItem, CompletionItemKind, Documentation, MarkupContent, Position};
-use crate::completion::{context::{Context, ValueTarget, complete_member, context, line_prefix}, scope::{MemberTy, Scope, Symbol}};
+use crate::{completion::{context::{Context, ValueTarget, complete_member, context, line_prefix}, scope::{MemberTy, Scope, Symbol}}, documents::{Document, ModuleCache, scope_at}};
 
 mod context;
-mod scope;
+pub mod scope;
 
 /// Represents a Vector of `CompletionItem`s
 pub type Completables = Vec<CompletionItem>;
@@ -47,11 +48,61 @@ fn create_completion_item(label: impl Into<String>, detail: impl Into<String>, k
     }
 }
 
+fn documented_completion_item(label: impl Into<String>, detail: impl Into<String>, documentation: impl Into<String>, kind: CompletionItemKind) -> CompletionItem {
+    let detail = detail.into();
+    let detail: Option<String> = if detail.is_empty() {
+        None
+    } else { Some(detail) };
+
+    CompletionItem {
+        label: label.into(), detail,
+        documentation: Some(Documentation::MarkupContent(MarkupContent {
+            kind: tower_lsp::lsp_types::MarkupKind::Markdown, value: documentation.into()
+        })),
+        kind: Some(kind),
+        ..Default::default()
+    }
+}
+
+/// Creates a completion item from a list of documentation text. `new_lines_count` is the number of newlines
+/// that seperates each documentation string; It is 1 if omitted. 
+// fn list_doc_completion_item(label: impl Into<String>, detail: impl Into<String>, documentation: Vec<impl Into<String>>,
+//                             kind: CompletionItemKind, new_lines_count: Option<u64>) -> CompletionItem
+// {
+//     let detail = detail.into();
+//     let detail: Option<String> = if detail.is_empty() {
+//         None
+//     } else { Some(detail) };
+//     let documentation: Vec<String> = documentation.into_iter().map(|doc| doc.into()).collect();
+
+//     let new_lines_count = new_lines_count.unwrap_or(1);
+//     let mut seperator = String::new();
+//     for _ in 0..new_lines_count {
+//         // Add a newline for each count requested
+//         seperator += "\n";
+//     }
+
+//     let value = documentation.join(&seperator);
+
+//     CompletionItem {
+//         label: label.into(), detail,
+//         documentation: Some(Documentation::MarkupContent(MarkupContent {
+//             kind: tower_lsp::lsp_types::MarkupKind::Markdown, value: value
+//         })),
+//         kind: Some(kind),
+//         ..Default::default()
+//     }
+// }
+
 /// Creates a vector of `CompletionItem`s using a given vector of (label, detail, kind)
-fn from_comp_items(items: Vec<(impl Into<String>, impl Into<String>, CompletionItemKind)>) -> Completables {
+fn from_comp_items(items: Vec<(impl Into<String>, impl Into<String>, Option<impl Into<String>>, CompletionItemKind)>) -> Completables {
     let mut completion_items: Completables = Vec::new();
-    for (label, detail, kind) in items {
-        completion_items.push(create_completion_item(label, detail, kind));
+    for (label, detail, documentive, kind) in items {
+        if let Some(documentation) = documentive {
+            completion_items.push(documented_completion_item(label, detail, documentation, kind));
+        } else {
+            completion_items.push(create_completion_item(label, detail, kind));
+        }
     }
     completion_items
 }
@@ -61,56 +112,56 @@ fn from_comp_items(items: Vec<(impl Into<String>, impl Into<String>, CompletionI
 /// request. They never change at runtime.
 static TYPE_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|| {
     from_comp_items(vec![
-        ("int", "An integer in Max, up to 64-bit and signed", CompletionItemKind::TYPE_PARAMETER),
-        ("float", "A float in Max, up to 64-bit and signed", CompletionItemKind::TYPE_PARAMETER),
-        ("string", "A string max in Max, indicated by double quotations. Almost all types can be transformed into a string representation", CompletionItemKind::TYPE_PARAMETER),
-        ("boolean", "A boolean in Max, can be either true, false, or possible", CompletionItemKind::TYPE_PARAMETER),
-        ("list", "A collection of other types in one type. This can hold an element type", CompletionItemKind::TYPE_PARAMETER),
-        ("dictionary", "A collection of keys and values, each being their own individual type", CompletionItemKind::TYPE_PARAMETER),
+        ("int", "The Integer Type", Some("An integer in Max, up to *64-bit* and signed"), CompletionItemKind::TYPE_PARAMETER),
+        ("float", "The Float Type", Some("A float in Max, up to *64-bit* and signed"), CompletionItemKind::TYPE_PARAMETER),
+        ("string", "The String Type", Some("A string max in Max, indicated by double quotations. Almost all types can be transformed into a string representation"), CompletionItemKind::TYPE_PARAMETER),
+        ("boolean", "The Boolean Type", Some("A boolean in Max, can be either true, false, or possible"), CompletionItemKind::TYPE_PARAMETER),
+        ("list", "The List Collection Type", Some("A collection of other types in one type. This can hold an element type"), CompletionItemKind::TYPE_PARAMETER),
+        ("dictionary", "The Dictionary Collection Type", Some("A collection of keys and values, each being their own individual type"), CompletionItemKind::TYPE_PARAMETER),
     ])
 });
 
 /// All the defined task types in Max, they are regarded as Type parameters as well
 static TASK_TYPE_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|| {
     from_comp_items(vec![
-        ("function", "A function task that can be called and passed arguments into", CompletionItemKind::TYPE_PARAMETER),
-        ("coroutine", "A coroutine task that can be called run, pause, cancel, or terminate on, and can yield values", CompletionItemKind::TYPE_PARAMETER),
-        ("event", "An event task that can be created in multiple partials, and emitted to call all partials in order", CompletionItemKind::TYPE_PARAMETER),
-        ("native", "A keyword used to define a native Max task", CompletionItemKind::TYPE_PARAMETER),
+        ("function", "The Function Tasktype", Some("A function task that can be called and passed arguments into"), CompletionItemKind::TYPE_PARAMETER),
+        ("coroutine", "The Coroutine Tasktype", Some("A coroutine task that can be called run, pause, cancel, or terminate on, and can *yield* values"), CompletionItemKind::TYPE_PARAMETER),
+        ("event", "The Event Tasktype", Some("An event task that can be created in **multiple partials**, and emitted to call *all* partials in order"), CompletionItemKind::TYPE_PARAMETER),
+        ("native", "A keyword used to define a native Max task", None, CompletionItemKind::TYPE_PARAMETER),
     ])
 });
 
 /// All the defined modal types in Max. They are regarded as Type parameters
 static MODEL_TYPE_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|| {
     from_comp_items(vec![
-        ("object", "An object model that can hold fields and tasks, and constructed as a value. \
-        Objects allow static members, which can be accessed by instances or this object definition directly",
+        ("object", "The Object Modeltype", Some("An object model that can hold fields and tasks, and constructed as a value. \
+        Objects allow *static* members, which can be accessed by instances or this object definition directly"),
         CompletionItemKind::TYPE_PARAMETER),
-        ("struct", "A struct model that can hold fields and tasks, and constructed as a value. \
-        Structs can not hold static members, and are better suited for collecting data into one representation",
+        ("struct", "The Structure Modeltype", Some("A struct model that can hold fields and tasks, and constructed as a value. \
+        Structs can **not** hold static members, and are better suited for collecting data into one representation"),
         CompletionItemKind::TYPE_PARAMETER),
-        ("interface", "An interface model that holds absract fields and tasks, and extended from by other model types.",
+        ("interface", "The Interface Modeltype", Some("An interface model that holds abstract fields and tasks, and can be *extended* from by other model types."),
         CompletionItemKind::TYPE_PARAMETER),
-        ("repr", "A repr model (for representation) that represents a type with the given name.",
+        ("repr", "The Representation Modeltype", Some("A repr model (for *representation*) that represents a type with the given name."),
         CompletionItemKind::TYPE_PARAMETER)
     ])
 });
 
 static ATTRIBUTE_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|| {
     from_comp_items(vec![
-        ("public", "Attributes publicity; The member can be seen and accessed outside the model", CompletionItemKind::KEYWORD),
-        ("private", "Attributes privacy; The member can only be seen and accessed inside the model", CompletionItemKind::KEYWORD),
-        ("protected", "Attributes protection; The member can only be seen and accessed inside the model and it's inheritors", CompletionItemKind::KEYWORD),
-        ("static", "Attributes stasis; A field member holds the same value across all instances of this model. A task member can only be called with \
-        the object definition name, and can only access static members inside the model.", CompletionItemKind::KEYWORD),
+        ("public", "The Public Attribute", Some("Attributes publicity; The member can be seen and accessed outside the model"), CompletionItemKind::KEYWORD),
+        ("private", "The Private Attribute", Some("Attributes privacy; The member can only be seen and accessed inside the model"), CompletionItemKind::KEYWORD),
+        ("protected", "The Protected Attribute", Some("Attributes protection; The member can only be seen and accessed inside the model and it's inheritors"), CompletionItemKind::KEYWORD),
+        ("static", "The Static Attribute", Some("Attributes stasis; A field member holds the same value across all instances of this model. A task member can only be called with \
+        the object definition name, and can only access static members inside the model."), CompletionItemKind::KEYWORD),
     ])
 });
 
 static DECLARATION_MODIFIER_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|| {
     from_comp_items(vec![
-        ("monic", "Prevents the value from being transferred", CompletionItemKind::KEYWORD),
-        ("fixed", "Fixes the variable to its initially assigned value. Fixed variables must always be assigned an inital value", CompletionItemKind::KEYWORD),
-        ("open", "Allows the variable to be shadowed", CompletionItemKind::KEYWORD),
+        ("monic", "The Monic Modifier", Some("Prevents the value from being transferred"), CompletionItemKind::KEYWORD),
+        ("fixed", "The Fixed Modifier", Some("Fixes the variable to its initially assigned value. Fixed variables must always be assigned an inital value"), CompletionItemKind::KEYWORD),
+        ("open", "The Open Modifier", Some("Allows the variable to be shadowed"), CompletionItemKind::KEYWORD),
     ])
 });
 
@@ -118,116 +169,109 @@ static DECLARATION_MODIFIER_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|
 static GENERAL_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|| {
     from_comp_items(vec![
         (
-            "using",
-            "The 'using' keyword for Max. Use this to import a module from a library or your own modules. \
+            "using", "The 'using' keyword for Max",
+            Some("Use this to import a module from a library or your own modules. \
             This can also import objects and symbols from a module using member accessing (e.g. using math.cos). \
-            Always end the using statement with a semicolon. It guarantees the server to know what you are using/ \
+            Always end the using statement with a semicolon. It *guarantees* the server to know what you are using/ \
             The word 'using' is a real consideration as to how importing in Max works, as 'using' a module means \
             the compiler has automatic access to whatever was imported, essentially knowing what was imported in \
-            past tense. This means the Runtime cares not about what methods or objects imported are passed into it, \
-            it only cares that the imported object exists from the compiler's knowledge.",
+            *past tense*. This means the Runtime cares not about what methods or objects imported are passed into it, \
+            it only cares that the imported object exists from the compiler's knowledge."),
             CompletionItemKind::KEYWORD
         ),
         (
-            "decl",
-            "Begins a variable declaration. Declarations in Max can be verbose but straightforward, as the structure is as follows:
+            "decl", "Begins a variable declaration",
+            Some("Declarations in Max can be verbose but straightforward, as the structure is as follows:
              - 'decl' -> [modifiers (e.g. 'fixed')] -> name -> [as type] -> = value -> [, resort otherValue]
-            Although the creator of Max used PascalCase in his variable naming, there is no strict casing guidelines for declarations.",
+            Although the creator of Max used PascalCase in his variable naming, there are *no* strict casing guidelines for declarations."),
             CompletionItemKind::KEYWORD
         ),
         (
-            "resort",
-            "The keyword in a declaration that declares a variable's resort value. A resort value is a held value within a declaration \
-            that is called when the variable becomes nil, and immediately replaces the nil with the resort value. Essentially, a declaration \
-            with a resort value can never be nil. Resort values can never be changed, and also follow typing rules if specified in the declaration.",
+            "resort", "Signifies a declaration resortable",
+            Some("The keyword in a declaration that declares a variable's resort value. A resort value is a held value within a declaration \
+            that is called when the variable becomes nil, and **immediately** replaces the nil with the resort value. Essentially, a declaration \
+            with a resort value can **never** be nil. Resort values can *never* be changed, and also follow typing rules if specified in the declaration."),
             CompletionItemKind::KEYWORD
         ),
-        ("say", "Max's built-in keyword to print out whatever follows it to the stdout", CompletionItemKind::KEYWORD),
+        ("say", "", Some("Max's built-in keyword to print out whatever follows it to the stdout"), CompletionItemKind::KEYWORD),
         (
-            "def",
-            "Begins a task definition. Task definitions in Max are symbols in a module that vary in concept and use, but \
+            "def", "Begins a task definition",
+            Some("Task definitions in Max are symbols in a module that vary in concept and use, but \
             always follow two core rules: They can be called in one way or another, and they hold repeatable code. \
-            Task definitions are always able to imported from other modules, and are global in the module once defined.",
+            Task definitions are always able to imported from other modules, and are global in the module once defined."),
             CompletionItemKind::KEYWORD
         ),
         (
-            "model",
-            "Begins the definition of a model. Model definitions, alike task definitions, are seperated into different kinds \
-            and are used to create representations of other things or collections in general.",
+            "model", "Begins the definition of a model",
+            Some("Model definitions, alike task definitions, are seperated into different kinds \
+            and are used to create representations of other things or collections in general."),
             CompletionItemKind::KEYWORD
         ),
         (
-            "enum",
-            "Begins an enum definition. Enums are containers that hold members that can be accessed from the container. \
+            "enum", "Begins an enum definition",
+            Some("Enums are containers that hold members that can be accessed from the container. \
             Enums are global to the entire module once defined (unless it is skipped over in runtime), and are accessible \
             from other modules. Enum members can hold sub-members or a sub-enum reference. These essentially allow members of \
-            an enum to be containers themselves that hold enums deeper in the 'roots' of an enum.",
+            an enum to be containers themselves that hold enums deeper in the 'roots' of an enum."),
             CompletionItemKind::KEYWORD
         ),
-        ("open", "A declaration modifier that allows a variable to be shadowed. \
-        A variable that shadows another variable can also be declared as open.", CompletionItemKind::KEYWORD),
-        ("monic", "A declaration modifier that ensures a variable to not be be transferred by any kind of assignment or calculation \
-        into another variable. This includes assignment and compound assignment, but also monic values returned from tasks. \
-        Creating new exclusive instances such as native methods like toUpper() is allowed for assigning to a monic value.", CompletionItemKind::KEYWORD),
-        ("fixed", "A declaration modifier that fixes a variables value to whatever was first declared. \
-        A fixed declaration MUST be initialised with a value.", CompletionItemKind::KEYWORD),
-        ("if", "Allows evaluating a condition and running different blocks of code depending on the condition result. \
-        The condition must always result in a boolean.", CompletionItemKind::KEYWORD),
-        ("then", "Starts a new block of code. This is identical to 'do', but better represents the statements it is used for.", CompletionItemKind::KEYWORD),
-        ("elif", "Adds another conditional branch to be evaluated in an if statement.", CompletionItemKind::KEYWORD),
-        ("else", "Represents the start of a block of code that is defaulted to when a condition is not met.", CompletionItemKind::KEYWORD),
-        ("maybe", "A specific block of code for if statements that is evaluated when the condition is a possible.", CompletionItemKind::KEYWORD),
-        ("conclude", "A universal keyword that always represents the end of a block of code.", CompletionItemKind::KEYWORD),
-        ("while", "Allows running a block of code constantly whilst a given condition is true.", CompletionItemKind::KEYWORD),
-        ("for", "Allows running a block of code a certain number of times using a starting integer and ending integer. \
-        The declared integer can also be used within the block of code, and is updated every loop.", CompletionItemKind::KEYWORD),
-        ("foreach", "Allows running a block of code with a given collection and variable(s) tied to the items in said collection. \
-        Each item is used in the block of code invidually, and the block runs as many times as there are items in the collection.", CompletionItemKind::KEYWORD),
-        ("match", "Evaluates an expression and matches it against cases. Once a case matches, the case block runs. \
-        A match statement can also have a default block of code using 'else'.", CompletionItemKind::KEYWORD),
-        ("case", "Starts a case by following up with a value to match against a match statements expression. \
+        ("if", "A statement with a condition and branches", Some("Allows evaluating a condition and running different blocks of code depending on the condition result. \
+        The condition must always result in a boolean."), CompletionItemKind::KEYWORD),
+        ("then", "Starts a new block of code", Some("This is identical to 'do', but better represents statements that 'branch' out."), CompletionItemKind::KEYWORD),
+        ("elif", "", Some("Adds another conditional branch to be evaluated in an if statement."), CompletionItemKind::KEYWORD),
+        ("else", "", Some("Represents the start of a block of code that is defaulted to when a condition is not met."), CompletionItemKind::KEYWORD),
+        ("maybe", "", Some("A specific block of code for if statements that is evaluated when the condition is a possible."), CompletionItemKind::KEYWORD),
+        ("conclude", "", Some("A universal keyword that always represents the end of a block of code."), CompletionItemKind::KEYWORD),
+        ("while", "Runs whilst a condition is true", Some("Allows running a block of code constantly whilst a given condition is **true**."), CompletionItemKind::KEYWORD),
+        ("for", "Iterates over integer indexes", Some("Allows running a block of code a certain number of times using a starting integer and ending integer. \
+        The declared integer can also be used within the block of code, and is updated every loop."), CompletionItemKind::KEYWORD),
+        ("foreach", "Iterates over a collection", Some("Allows running a block of code with a given collection and variable(s) tied to the items in said collection. \
+        Each item is used in the block of code invidually, and the block runs as many times as there are items in the collection."), CompletionItemKind::KEYWORD),
+        ("match", "Matches an expression against patterns", Some("Evaluates an expression and matches it against cases. Once a case matches, the case block runs. \
+        A match statement can also have a *default* block of code using 'else'."), CompletionItemKind::KEYWORD),
+        ("case", "Holds a pattern to match against", Some("Starts a case by following up with a value to match against a match statements expression. \
         Once this case statement matches, the matching stops and runs the block of code. However, if there is no 'break' \
-        at the end of a case, the match statements falls through to the next case automatically and runs it's code, and so on \
-        until a break statement is hit, or the else case is finally evaluated.", CompletionItemKind::KEYWORD),
-        ("do", "Starts a new block of code. This is identical to 'then', but better represents the statements it is used for.", CompletionItemKind::KEYWORD),
-        ("true", "A keyword representing 'true'", CompletionItemKind::KEYWORD),
-        ("false", "A keyword representing 'false'", CompletionItemKind::KEYWORD),
-        ("possible", "A boolean type that can have an attached condition using 'when()'. When this posssible is evaluated by the condition, \
+        at the end of a case, the match statements falls through to the **next** case **automatically** and runs it's code, and so on \
+        until a break statement is hit, or the else case is finally evaluated."), CompletionItemKind::KEYWORD),
+        ("do", "Starts a new block of code", Some("This is identical to 'then', but better represents statements that loop over a block of code."), CompletionItemKind::KEYWORD),
+        ("true", "A keyword representing 'true'", None, CompletionItemKind::KEYWORD),
+        ("false", "A keyword representing 'false'", None, CompletionItemKind::KEYWORD),
+        ("possible", "A 'third' boolean with special usage", Some("A boolean type that can have an attached condition using 'when()'. When this posssible is evaluated by the condition, \
         it becomes either true or false, and acts like either values with expressions and code interactions. \
         A possible with a condition will constantly check it's condition when some kind of expression or statement is run,
-        immediately switching from true and false depending on the conditions newly evaluated value. You can stop a \
+        *immediately* switching from true and false depending on the conditions newly evaluated value. You can stop a \
         possible from being evaluated by it's condition(s) by using 'freeze()'. \
-        Possibles have their own unique interaction with true and false when unevaluated.", CompletionItemKind::KEYWORD),
-        ("break", "Breaks out of a loop or statement if supported. This does not break out of tasks.", CompletionItemKind::KEYWORD),
-        ("skip", "Skips over one iteration of a loop, moving back to the beginning of the loop block \
-        and updating any values based on the loop as though one loop block was completed.", CompletionItemKind::KEYWORD),
-        ("nil", "The 'nil' value of Max. Any variable of any type can be assigned nil, but it can be replaced \
-        by resort values instead if you wish.", CompletionItemKind::KEYWORD),
-        ("as", "Keyword used to indicate static type specification.", CompletionItemKind::KEYWORD),
-        ("to", "Keyword in for loops to indicate where the variable reaches.", CompletionItemKind::KEYWORD),
-        ("of", "Keyword used to indicate static element type specification in collection types.", CompletionItemKind::KEYWORD),
-        ("in", "Keyword used to tie a variable to the individual elements of a collection being iterated over.", CompletionItemKind::KEYWORD),
-        ("with", "Keyword used to signify a tasks parameters. This is always followed by parenthesis", CompletionItemKind::KEYWORD),
-        ("return", "Signifies the return from a task, ending it early. A return statement can also carry a value with, \
-        supplying a value that assigned itself to a task call.", CompletionItemKind::KEYWORD),
-        ("yield", "Specific to coroutines, this yields the coroutine by returning, with an optional value. \
-        Yielding preserves the position the coroutine currently is, meaning once the coroutine is run again, \
-        it comes picks back up where it left after the yield.", CompletionItemKind::KEYWORD),
-        ("emit", "Emits an event task that follows it. Since events are partial, the payload an event recieves (alike parameters) \
-        are in order of the definitions of the event partials.", CompletionItemKind::KEYWORD),
-        ("members", "Keyword that signifies defining the members of an enum or sub-members of an enum member.", CompletionItemKind::KEYWORD),
-        ("not", "Inverses a given boolean value or boolean resulting from an expression. With unresolved possibles, \
-        not does not affect it at all.", CompletionItemKind::OPERATOR),
-        ("and", "Represents the AND logic operator, requiring the left hand and right hand expressions to both \
-        evaluate to true in order to become true.", CompletionItemKind::OPERATOR),
-        ("or", "Represents the OR logic operator, where if either the left hand or right hand expressions resolve to true, \
-        the or expression resolves to true entirely", CompletionItemKind::OPERATOR),
-        ("step", "Operator keyword used in for loops to specify the incremental value the for loop variable is added by every loop. \
-        A negative step means the variable will step backwards.", CompletionItemKind::OPERATOR),
-        ("input", "The global input() task", CompletionItemKind::FUNCTION),
-        ("when", "The global when() task", CompletionItemKind::FUNCTION),
-        ("freeze", "The global freeze() task", CompletionItemKind::FUNCTION),
-        ("error", "The global error() task", CompletionItemKind::FUNCTION)
+        Possibles have their own unique interaction with true and false when unevaluated."), CompletionItemKind::KEYWORD),
+        ("break", "", Some("Breaks out of a loop or statement if supported. This does *not* break out of tasks."), CompletionItemKind::KEYWORD),
+        ("skip", "", Some("Skips over **one** iteration of a loop, moving back to the beginning of the loop block \
+        and updating any values based on the loop as though one loop block was completed."), CompletionItemKind::KEYWORD),
+        ("nil", "The 'nil' value of Max", Some("Any variable of any type can be assigned nil, but it can be replaced \
+        by resort values instead if you wish."), CompletionItemKind::KEYWORD),
+        ("as", "Keyword used to indicate static type specification.", None, CompletionItemKind::KEYWORD),
+        ("to", "Keyword used to indicate a range.", None, CompletionItemKind::KEYWORD),
+        ("of", "Keyword used to indicate static element type specification in collection types.", None, CompletionItemKind::KEYWORD),
+        ("in", "Keyword used to tie a variable to the individual elements of a collection being iterated over.", None, CompletionItemKind::KEYWORD),
+        ("with", "Keyword used to signify a tasks parameters. This is always followed by parenthesis", None, CompletionItemKind::KEYWORD),
+        ("return", "", Some("Signifies the return from a task, ending it **early**. A return statement can also carry a value with, \
+        supplying a value that assigned itself to a task call."), CompletionItemKind::KEYWORD),
+        ("yield", "", Some("*Specific* to coroutines, this yields the coroutine by returning, with an optional value. \
+        Yielding **preserves** the position the coroutine currently is, meaning once the coroutine is run again, \
+        it picks back up where it left after the yield."), CompletionItemKind::KEYWORD),
+        ("emit", "Used to emit events", Some("Emits an event task that follows it. Since events are partial, the payload an event recieves (alike parameters) \
+        are in *order of the definitions* of the event partials."), CompletionItemKind::KEYWORD),
+        ("members", "Keyword that signifies defining the members of an enum or sub-members of an enum member.", None, CompletionItemKind::KEYWORD),
+        ("not", "NOT Unary operator", Some("Inverses a given boolean value or boolean resulting from an expression. With unresolved possibles, \
+        not does not affect it at all."), CompletionItemKind::OPERATOR),
+        ("and", "AND logic operator", Some("Requires the left hand and right hand expressions to both \
+        evaluate to true in order to become true."), CompletionItemKind::OPERATOR),
+        ("or", "OR logic operator,", Some("If either the left hand or right hand expressions resolve to true, \
+        the or expression resolves to true entirely"), CompletionItemKind::OPERATOR),
+        ("step", "", Some("Operator keyword used in for loops to specify the incremental value the for loop variable is added by every loop. \
+        A negative step means the variable will step backwards."), CompletionItemKind::OPERATOR),
+        ("input", "The global input() task", None, CompletionItemKind::FUNCTION),
+        ("when", "The global when() task", None, CompletionItemKind::FUNCTION),
+        ("freeze", "The global freeze() task", None, CompletionItemKind::FUNCTION),
+        ("error", "The global error() task", None, CompletionItemKind::FUNCTION)
     ])
 });
 
@@ -238,36 +282,28 @@ static GENERAL_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|| {
 ///
 /// Only the `Member` and `TypeName` arms build a [`scope::Scope`], because lexing and parsing the
 /// whole document is the expensive step and the other arms don't need it.
-pub fn complete(text: &str, pos: Position, registry: &NativeRegistry) -> Completables {
-    let context: Context = context(line_prefix(text, pos));
+pub fn complete(doc: &Arc<Document>, pos: Position, registry: &NativeRegistry, cache: &ModuleCache, open: &HashMap<PathBuf, Arc<Document>>) -> Completables {
+    let context: Context = context(line_prefix(&doc.text, pos));
+    // Lazily build the scopes
+    let build_scope = || -> Option<Scope> {
+        let analysis = doc.analysis()?;
+        let modules = cache.tables_for(&analysis.using, open);
+        Some(scope_at(&analysis, modules, cursor_of(&doc.text, pos))) // LSP is 0-based, spans are 1-based, so we accommodate
+    };
 
     match context {
         Context::None => vec![],
 
-        Context::Member(chain) => {
-            let scope = scope::build(text, (pos.line + 1, pos.character + 1)); // LSP is 0-based, spans are 1-based, so we accommodate
-            complete_member(&chain, &scope, registry)
-        }
+        Context::Member(chain) => build_scope().map_or_else(Vec::new, 
+            |scope| complete_member(&chain, &scope, registry)),
 
         // int, float, ... plus the file's enum names
         Context::TypeName => {
-            let scope = scope::build(text, (pos.line + 1, pos.character + 1));
-
-
-            let (enums, objects, structs): (Completables, Completables, Completables) = (
-                scope.enums.keys().map(
-                    |enum_name| create_completion_item(enum_name, "", CompletionItemKind::ENUM)
-                ).collect(),
-                scope.objects.keys().map(
-                    |obj_name| create_completion_item(obj_name, "", CompletionItemKind::CLASS)
-                ).collect(),
-                scope.structs.keys().map(
-                    |struct_name| create_completion_item(struct_name, "", CompletionItemKind::STRUCT)
-                ).collect()
-            );
-
             let mut total: Completables = TYPE_NAME_ITEMS.clone();
-            total.extend(enums); total.extend(objects); total.extend(structs);
+            // Extend when the scope exists
+            if let Some(scope) = build_scope() {
+                total.extend(named_scope_items(&scope));
+            }
             total
         },
         // function, coroutine, event, native...
@@ -277,25 +313,23 @@ pub fn complete(text: &str, pos: Position, registry: &NativeRegistry) -> Complet
         // Inside '#[...]'
         Context::Attributes => ATTRIBUTE_NAME_ITEMS.clone(),
         // After `decl` and before the variable name
-        Context::DeclarationModifier(names) => {
-            // There are lots of bindings and cloning here
-            let mod_names = DECLARATION_MODIFIER_NAME_ITEMS.clone();
-            let items: Vec<&CompletionItem> = mod_names.iter().filter(|item| names.contains(&item.label)).collect();
-            let cloned: Completables = items.iter().cloned().cloned().collect();
-
-            cloned
-        }
+        Context::DeclarationModifier(names) => DECLARATION_MODIFIER_NAME_ITEMS.iter()
+            .filter(|item| names.contains(&item.label)).cloned().collect(),
         // keywords, types, global tasks, module names, symbols, yada yada...
         Context::General => {
-            let scope = scope::build(text, (pos.line + 1, pos.character + 1));
-            let mut completables = symbol_items(&scope);
+            let mut completables = build_scope().map_or_else(Vec::new, |scope| {
+                let mut symbols = symbol_items(&scope);
+                symbols.extend(named_scope_items(&scope));
+                symbols.extend(module_scope_items(&scope));
+                symbols
+            });
             completables.extend(GENERAL_NAME_ITEMS.clone());
 
             completables
         },
         Context::Value(v) => {
-            let scope = scope::build(text, (pos.line + 1, pos.character + 1));
-            let mut items = value_items(&v, &scope);
+            let mut items = build_scope()
+                .map_or_else(Vec::new, |scope| value_items(&v, &scope));
 
             // Then everything General offers, minus what we already listed (avoids duplicate suggestions)
             let extra: Completables = GENERAL_NAME_ITEMS.iter()
@@ -305,6 +339,167 @@ pub fn complete(text: &str, pos: Position, registry: &NativeRegistry) -> Complet
             items            
         }
     }
+}
+
+/// Specifically used for determining how to detail a completion item
+/// for any of the members of this enum.
+enum ScopeItemKind {
+    Enum(Vec<EnumMember>),
+    Object(ObjectLikeDefinition),
+    Struct(ObjectLikeDefinition)
+}
+
+fn named_scope_items(scope: &Scope) -> Completables {
+    let (enums, objects, structs): (Completables, Completables, Completables) = (
+        scope.enums.iter().map(
+            |(enum_name, members)|
+            documented_completion_item(enum_name, "", named_scope_item_docs(ScopeItemKind::Enum(members.clone()), Some(enum_name.clone())), CompletionItemKind::ENUM)
+        ).collect(),
+        scope.objects.iter().map(
+            |(obj_name, obj_def)|
+            documented_completion_item(obj_name, "", named_scope_item_docs(ScopeItemKind::Object(obj_def.clone()), None), CompletionItemKind::CLASS)
+        ).collect(),
+        scope.structs.iter().map(
+            |(struct_name, struct_def)|
+            documented_completion_item(struct_name, "", named_scope_item_docs(ScopeItemKind::Struct(struct_def.clone()), None), CompletionItemKind::STRUCT)
+        ).collect()
+    );
+    let merged: Completables = [enums, objects, structs].concat();
+    merged
+}
+
+/// Creates the `documentation` for a Completion item using the given `ScopeItemKind`.\
+/// Extra info can be passed into `extra`, aka the name of the ItemKind if needed.
+fn named_scope_item_docs(item_kind: ScopeItemKind, extra: Option<String>) -> impl Into<String> {
+    match item_kind {
+        ScopeItemKind::Enum(members) => {
+            let conjoin = |vec: Vec<max_compiler::ast::EnumMember>| -> Vec<String> {
+                let string_vec: Vec<String> = vec.iter().map(|member| {
+                    let mut member_doc = format!("\t{} = {}", &member.name, member.enumerable);
+                    if let Some(reference) = &member.sub_enum_reference {
+                        member_doc.push_str(&format!(" $ {},", reference));
+                    } else if let count = member.sub_members.len() && count > 0 {
+                        member_doc.push_str(&format!(" $ members /// {} sub-members \\\\\\ conclude,", count));
+                    }
+                    // Little final touch!
+                    if member_doc.find(',').is_none() {
+                        member_doc.push(',');
+                    }
+                    member_doc
+                }).collect();
+                string_vec
+            };
+
+            // To preserve the tab spaces, we use ```...```
+            // Add members and touch with 'conclude'!
+            let strung: String = format!("```max\nenum {} members\n{}\nconclude\n```", extra.unwrap_or_default(), conjoin(members).join("\n"));
+            strung
+        }
+
+        ScopeItemKind::Object(object) => {
+            object_like_item_doc(&object)
+        }
+        ScopeItemKind::Struct(r#struct) => {
+            object_like_item_doc(&r#struct)
+        }
+    }
+}
+
+/// For `named_scope_item_docs()`; Specifically the `ScopeItemKind::Object` and `ScopeItemKind::Struct`
+fn object_like_item_doc(object_like: &ObjectLikeDefinition) -> String {
+    let model_name = object_like.name.node.clone();
+    let model_type = if object_like.is_struct { "struct" } else { "object" };
+    let param_info: Vec<String> = object_like.parameters.iter().map(|param| {
+        let mut param_type = param.type_ref.clone().map_or(String::new(),
+            |ty| convert_typeref_name(&ty.node)
+        );
+        use max_compiler::ast::ParameterKind;
+        let param_kind = match param.kind {
+            ParameterKind::Required => "",
+            ParameterKind::Optional => "?",
+            ParameterKind::Variadic => "..."
+        };
+        // Push the kind into the type name (e.g. "string...", "int?")
+        param_type.push_str(param_kind);
+        // Only the type, the name doesn't matter at this level of abstraction
+        param_type.clone()
+    }).collect();
+
+    let params_joined = if param_info.is_empty() { "=>" }
+    else { &format!("with ({})", param_info.join(", "))};
+    let beginning = format!("model {} {} {} members", model_type, model_name, params_joined);
+    
+    let (mut fields, mut tasks): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    object_like.members.iter().for_each(|mem| {
+            use max_compiler::ast::ModelMember;
+            match mem {
+                ModelMember::Field(f) => {
+                    let type_name = if let Some(ty) = &f.declaration.type_ref {
+                        Some(String::from(" as ") + &convert_typeref_name(&ty.node))
+                    } else { None };
+                    fields.push(format!(
+                        "{}\tdecl {}{}",
+                        f.attributes.max_representation(false), &f.declaration.name, type_name.unwrap_or(String::new()))
+                    )
+                }
+
+                ModelMember::Task(t) => {
+                    let task_type = &t.definition.kind;
+                    let return_type = if let Some(ty) = &t.definition.return_type {
+                        Some(String::from(" return ") + &convert_typeref_name(&ty.node))
+                    } else { None };
+                    // We don't need '=>' if leads to just a semicolon
+                    let params = if t.definition.parameters.is_empty() { "" } else { " with (...)" };
+                    tasks.push(format!(
+                        "{}\tdef {} {}{}{};",
+                        t.attributes.max_representation(false), &t.definition.name, task_type, params, return_type.unwrap_or(String::new()))
+                    );
+                }
+            }
+        }
+    );
+
+    // Two newlines to prevent cluttering
+    let body = format!("{}\n\n{}", fields.join("\n\n"), tasks.join("\n\n"));
+
+    // Our FINAL return!!! Phew
+    let doc = format!("```max\n{}\n{}\nconclude\n```", beginning, body);
+    doc
+}
+
+/// Converts the `max_compiler::ast::TypeRef` into string names. Whilst the compiler
+/// has a similar fn to this
+fn convert_typeref_name(typeref: &max_compiler::ast::TypeRef) -> String {
+    use max_compiler::ast::TypeRef;
+    match typeref {
+        TypeRef::Int => "int".to_owned(),
+        TypeRef::Str => "string".to_owned(),
+        TypeRef::Float => "float".to_owned(),
+        TypeRef::Boolean => "boolean".to_owned(),
+        TypeRef::Coroutine => "coroutine".to_owned(),
+        TypeRef::List(l) => if let Some(elem) = l {
+            format!("list of {}", convert_typeref_name(elem.as_ref()))
+        } else {"dynamic list".to_owned()},
+        TypeRef::Dictionary(k, v) => {
+            let keyvalue_sig = match (k, v) {
+                (Some(kk), Some(vv)) =>
+                    format!("of ({}, {})", convert_typeref_name(kk.as_ref()), convert_typeref_name(vv.as_ref())),
+                (None, Some(vv)) => format!("of (keyTypes, {})", convert_typeref_name(vv.as_ref())),
+                (Some(kk), None) => format!("of ({}, dynamic)", convert_typeref_name(kk.as_ref())),
+                (None, None) => String::new()
+            };
+            if !keyvalue_sig.is_empty() {
+                format!("dictionary {}", keyvalue_sig)
+            } else { "keyTypes/dynamic dictionary".to_owned() }
+        }
+        TypeRef::Named(n) => n.clone()
+    }
+}
+
+fn module_scope_items(scope: &Scope) -> Completables {
+    let items =
+        scope.modules.keys().map(|module| create_completion_item(module, "", CompletionItemKind::MODULE));
+    items.collect()
 }
 
 /// What a value position expects, once the target's type is known
@@ -341,6 +536,20 @@ fn wanted_type(target: &ValueTarget, scope: &Scope) -> Wanted {
             }
         }
     }
+}
+
+fn cursor_of(text: &str, pos: Position) -> (u32, u32) {
+    // Grab the line
+    let line = text.lines().nth(pos.line as usize).unwrap_or_default();
+    let (mut units, mut chars) = (0u32, 0u32);
+    // Count each character by it's UTF-16 length until we reach the cursor character
+    for c in line.chars() {
+        if units >= pos.character { break; }
+        units += c.len_utf16() as u32;
+        // The actual chars length continues only to grow by 1
+        chars += 1;
+    }
+    (pos.line + 1, chars + 1)
 }
 
 // ------------------------------ \\
@@ -421,6 +630,7 @@ fn ty_name(ty: &MemberTy) -> String {
     match ty {
         MemberTy::Unknown => String::from("dynamic"),
         MemberTy::Key(name) => key_name(name).to_owned(),
+        MemberTy::Module(module) => String::from("module-") + module,
 
         MemberTy::Enum(enum_name) => format!("(Enum) {}", enum_name),
         MemberTy::EnumMember(member_name) => {
