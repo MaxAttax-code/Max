@@ -1,13 +1,18 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use max_compiler::lexer::Lexer;
+use max_compiler::compiler::SymbolTable;
 use max_compiler::parser::Parser;
-use max_compiler::ast::{Declaration, EnumMember, Expression, ExpressionKind, ModelDefinition, ModifierSet, ObjectLikeDefinition, StatementKind, TypeRef};
+use max_compiler::ast::{Declaration, EnumMember, Expression, ExpressionKind, ModifierSet, ObjectLikeDefinition, TypeRef};
 use max_compiler::token::{Token, TokenKind as K};
+
+use crate::documents::DocAnalysis;
 
 #[derive(Clone)]
 pub enum MemberTy {
     Key(&'static str),
+    #[allow(dead_code)]
+    Module(&'static str),
     Enum(String),
     /// Holds a specific member known from it's path, denoted by the vector of strings that join to form said path
     EnumMember(Vec<String>),
@@ -17,7 +22,7 @@ pub enum MemberTy {
 }
 
 /// Holds the same *line/column* convention as the public `Span`, but as a type
-type Pos = (u32, u32);
+pub type Pos = (u32, u32);
 
 /// A name that is visible at the cursor, with its guessed type. Variables only for now;
 /// parameters will join them soon!
@@ -88,7 +93,8 @@ impl Pending {
 /// - Expression lambdas (`(x) => x + 1`) do not scope their parameters yet as they do
 /// not rely on body keywords like `do` or `conclude`
 /// - Object-Construction parameters end up visible in object methods
-pub fn symbols_at(tokens: &[Token], cursor: Pos, locals: ScopeLocals) -> Vec<Symbol> {
+pub fn symbols_at(doc: &DocAnalysis, cursor: Pos, locals: ScopeLocals) -> Vec<Symbol> {
+    let tokens = &doc.tokens;
     // Our beginning stack
     let mut stack = vec![Frame::new(FrameKind::Block, false)];
     let mut pending: Option<Pending> = None;
@@ -133,7 +139,7 @@ pub fn symbols_at(tokens: &[Token], cursor: Pos, locals: ScopeLocals) -> Vec<Sym
             }
 
             K::Decl => {
-                if let Some((decl, used)) = parse_declaration_at(tokens, i) {
+                if let Some((decl, used)) = doc.declarations.get(&i) {
                     let finished_before_cursor = decl.full_span.end_pos() < cursor;
                     if snapshot.is_none() && finished_before_cursor {
                         let symbol = symbol_from(&decl, &stack, locals);
@@ -230,24 +236,17 @@ fn symbol_from(decl: &Declaration, stack: &[Frame], locals: ScopeLocals) -> Symb
     Symbol { name: decl.name.clone(), ty, decl_ty: declared, modifiers }
 }
 
-/// Runs the real parser on the tokens from `index`; returns the declaration and how many tokens it used
-fn parse_declaration_at(tokens: &[Token], index: usize) -> Option<(Declaration, usize)> {
-    let mut parser = Parser::new(tokens[index..].to_vec());
-    let declaration = parser.parse_declaration().ok()?;
-    Some((declaration, parser.position()))
-}
-
 /// Represents a map of enums/enum members and their respective (sub-)members
-pub type EnumMembs = HashMap<String, Vec<EnumMember>>;
+pub type EnumMembs = Arc<HashMap<String, Vec<EnumMember>>>;
 /// A map of model names and their definitions
-pub type ObjectLikes = HashMap<String, ObjectLikeDefinition>;
-// A map of task names and their definitions, *regardless* of their task-type
-// pub type TaskCallables = HashMap<String, TaskDefinition>;
+pub type ObjectLikes = Arc<HashMap<String, ObjectLikeDefinition>>;
+/// A map of module names and their corresponding `SymbolTable`s
+pub type Modules = HashMap<String, Arc<SymbolTable>>;
 
 /// Combines the local fields of a `Scope` into one to prevent parameter
 /// overcrowding in functions. The first `ObjectLikes` is for objects, whilst
-/// the second is for structs
-pub type ScopeLocals<'a> = (&'a EnumMembs, &'a ObjectLikes, &'a ObjectLikes);
+/// the second is for structs.
+pub type ScopeLocals<'a> = (&'a EnumMembs, &'a ObjectLikes, &'a ObjectLikes, &'a Modules);
 
 /// What the document defines that completion can see.
 /// Do not confuse this as scopes for variable declaration!
@@ -263,7 +262,8 @@ pub struct Scope {
     pub enums: EnumMembs,
     pub objects: ObjectLikes,
     /// The structs are seperated from objects to make finding specifics easier
-    pub structs: ObjectLikes
+    pub structs: ObjectLikes,
+    pub modules: Modules
 }
 
 /// A written type annotation (`as string`) to a [`MemberTy`]. Static typing means the
@@ -357,6 +357,9 @@ fn infer(expr: &Expression, known: &[Symbol], locals: ScopeLocals) -> MemberTy {
             // Get the chain or get out!
             let Some(chain) = flatten_chain(expr) else { return MemberTy::Unknown; };
 
+            // Check for modules, since module accessing always leads to inner member-access
+            
+
             // Declared vars always come first!
             let mut path = match known.iter().rev().find(|s| s.name == chain[0]) {
                 Some(Symbol {
@@ -421,45 +424,4 @@ fn flatten_chain(expr: &Expression) -> Option<Vec<String>> {
 
         _ => None,
     }
-}
-
-/// Builds the [`Scope`] for a document, using a [`Lexer`] to provide the statements to collect.
-///
-/// `cursor_line` is **1-based**, to match the spans in the AST; callers convert from LSP's
-/// 0-based lines with `+ 1`.
-///
-/// It lexes and parses the whole document on every call. The parser's error recovery returns
-/// whatever statements it managed to read, so a half-typed line costs only itself. But a
-/// **lexer** error (unterminated string or block comment) gives an empty scope, because
-/// tokenising currently stops at the first error.
-/// 
-/// Self Note: *Caching by document version is the obvious
-/// optimisation if this ever feels slow.*
-pub fn build(text: &str, cursor: Pos) -> Scope {
-    let mut scope = Scope { symbols: Vec::new(), enums: HashMap::new(), objects: HashMap::new(), structs: HashMap::new() };
-
-    // A lexer error anywhere (unterminated string/comment) means no scope for now
-    let Ok(tokens) = Lexer::new(text).tokenise() else { return scope };
-    let (statements, _) = Parser::new(tokens.clone()).parse();
-
-    for s in &statements {
-        match &s.kind {
-            StatementKind::Enum(e) => { scope.enums.insert(e.identifier.clone(), e.members.clone()); }
-            StatementKind::Model(m) => {
-                match m {
-                    ModelDefinition::ObjectLike(obj) => {
-                        if obj.is_struct {
-                            scope.structs.insert(obj.name.node.clone(), obj.clone());
-                        } else {
-                            scope.objects.insert(obj.name.node.clone(), obj.clone());
-                        }
-                    }
-                }
-            }
-
-            _ => {}
-        }
-    }
-    scope.symbols = symbols_at(&tokens, cursor, (&scope.enums, &scope.objects, &scope.structs));
-    scope
 }
