@@ -2,6 +2,7 @@ use crate::{ast::Span, error::{MaxDiagnostic, Severity}, token::{Token, TokenKin
 
 pub struct Lexer {
     chars: Vec<char>,
+    diagnostics: Vec<MaxDiagnostic>,
     pos: usize,
     line: u32,
     column: u32,
@@ -13,13 +14,14 @@ impl Lexer {
 
         Lexer {
             chars,
+            diagnostics: Vec::new(),
             pos: 0,
             line: 1,
             column: 1
         }
     }
 
-    pub fn tokenise(mut self) -> Result<Vec<Token>, MaxDiagnostic> {
+    pub fn tokenise(mut self) -> Result<Vec<Token>, Vec<MaxDiagnostic>> {
         let mut tokens: Vec<Token> = vec![];
 
         while self.pos < self.chars.len() {
@@ -32,7 +34,10 @@ impl Lexer {
             }
 
             match c {
-                '"' => tokens.push(self.read_string()?),
+                '"' => match self.read_string() {
+                    Ok(ok) => tokens.push(ok),
+                    Err(diag) => self.diagnostics.push(diag),
+                },
 
                 // A number
                 c if c.is_ascii_digit() => tokens.push(self.read_number()),
@@ -47,13 +52,20 @@ impl Lexer {
                 // It has it's own kind of method
                 '/' => {
                     // A '/' may start a comment instead of being a token
-                    if let Some(token) = self.read_slash()? {
-                        tokens.push(token);
+                    match self.read_slash() {
+                        Ok(ok) => 
+                            if let Some(token) = ok {
+                                tokens.push(token);
+                            }
+                        Err(diag) => self.diagnostics.push(diag),
                     }
                 }
 
                 // In the end, the leftover tokens are all just symbol kinds
-                _ => tokens.push(self.read_symbol(c)?),
+                _ => match self.read_symbol(c) {
+                    Ok(ok) => tokens.push(ok),
+                    Err(diag) => self.diagnostics.push(diag),
+                }
             }
         }
 
@@ -222,6 +234,7 @@ impl Lexer {
 
             "break" => K::Break,
             "skip" => K::Skip,
+            "fallthrough" => K::FallThrough,
             "this" => K::This,
 
             "nil" => K::Nil,
