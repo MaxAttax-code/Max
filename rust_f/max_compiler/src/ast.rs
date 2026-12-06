@@ -41,7 +41,7 @@ impl Span {
     }
 }
 
-/// Any value that also remembers where it came from
+/// **Any** value that also remembers where it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spanned<T> {
     pub node: T,
@@ -320,6 +320,26 @@ impl Attributes {
         };
         format!("- **Visibility:** {visibility}")
     }
+
+    /// Creates String in fashion to how attributes are written down in Max.
+    /// Since attributes are not shown at all if they are omitted, this can be
+    /// used for both objects and structs.
+    pub fn max_representation(&self, allow_empty: bool) -> String {
+        let visibility = match self.visibility {
+            Some(Visibility::Public) => "public",
+            Some(Visibility::Private) => "private",
+            Some(Visibility::Protected) => "protected",
+            // Ignored since it's not written
+            None => "",
+        };
+        // Oh yeah, and a tab space at the beginning... and
+        // Yes, a newline is added at the end. Who writes attributes on the same line as the member???
+        let representation: Vec<&str> = vec![visibility, self.is_static.then_some("static").unwrap_or("")];
+        if representation.iter().all(|str| str.is_empty()) && !allow_empty {
+            // '#[]' means nothing was found!
+            String::new()
+        } else { format!("\t#[{}]\n", representation.into_iter().filter(|s| !s.is_empty()).collect::<Vec<&str>>().join(", ")) }
+    }
 }
 
 pub trait ModelMemberKind {
@@ -538,6 +558,7 @@ pub enum StatementKind {
     // Pretty special, they have no operands
     Break,
     Skip,
+    FallThrough,
 
     TaskDefinition(TaskDefinition),
     Model(ModelDefinition),
