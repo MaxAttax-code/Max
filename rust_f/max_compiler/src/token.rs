@@ -50,6 +50,7 @@ pub enum TokenKind {
 
     Break,
     Skip,
+    FallThrough,
     This,
 
     Equals,
