@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use max_compiler::ast::Span;
 use tower_lsp::lsp_types::*;
@@ -7,7 +7,7 @@ use crate::{Document, FixKind, occurrences};
 /// Creates a quick-fix code action, using the given arguments
 /// The `range` will be where the code action takes place, and the
 /// `new_text` will replace
-pub fn quick_fix(uri: &Url, docs: &HashMap<Url, Document>, diag: &Diagnostic, title: String, fix_kind: FixKind) -> Option<CodeActionOrCommand> {
+pub fn quick_fix(uri: &Url, docs: &HashMap<Url, Arc<Document>>, diag: &Diagnostic, title: String, fix_kind: FixKind) -> Option<CodeActionOrCommand> {
     // We use '?' so that a non-existent fix means no action to be taken
     let edit = fix_to_edit(uri, docs, fix_kind)?;
     
@@ -22,7 +22,7 @@ pub fn quick_fix(uri: &Url, docs: &HashMap<Url, Document>, diag: &Diagnostic, ti
 }
 
 /// Convert a given `FixKind` into a fitted `WorkspaceEdit`
-pub fn fix_to_edit(uri: &Url, docs: &HashMap<Url, Document>, fix_kind: FixKind) -> Option<WorkspaceEdit> {
+pub fn fix_to_edit(uri: &Url, docs: &HashMap<Url, Arc<Document>>, fix_kind: FixKind) -> Option<WorkspaceEdit> {
     let fix = match fix_kind {
         FixKind::Push { text, position: (line, column) } => {
             let at = Position::new(line, column);
