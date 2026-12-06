@@ -273,7 +273,7 @@ pub fn complete_member(chain: &[String], scope: &Scope, registry: &NativeRegistr
     if let Some(sym) = scope.symbols.iter().rev().find(|s| s.name == chain[0]) {
         let mut ty = sym.ty.clone();
         for segment in &chain[1..] {
-            ty = member_type(&ty, segment, registry, (&scope.enums, &scope.objects, &scope.structs));
+            ty = member_type(&ty, segment, registry, (&scope.enums, &scope.objects, &scope.structs, &scope.modules));
         }
 
         return match ty {
