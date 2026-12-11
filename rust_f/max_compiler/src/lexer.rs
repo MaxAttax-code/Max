@@ -8,6 +8,8 @@ pub struct Lexer {
     column: u32,
 }
 
+type Lexed = (Vec<Token>, Vec<MaxDiagnostic>);
+
 impl Lexer {
     pub fn new(source: &str) -> Self {
         let chars: Vec<char> = source.chars().collect();
@@ -21,7 +23,7 @@ impl Lexer {
         }
     }
 
-    pub fn tokenise(mut self) -> Result<Vec<Token>, Vec<MaxDiagnostic>> {
+    pub fn tokenise(mut self) -> Lexed {
         let mut tokens: Vec<Token> = vec![];
 
         while self.pos < self.chars.len() {
@@ -64,12 +66,16 @@ impl Lexer {
                 // In the end, the leftover tokens are all just symbol kinds
                 _ => match self.read_symbol(c) {
                     Ok(ok) => tokens.push(ok),
-                    Err(diag) => self.diagnostics.push(diag),
+                    Err(diag) => {
+                        // 'Empty' for the Parser to recognise as rubbish
+                        tokens.push(Token::empty());
+                        self.diagnostics.push(diag)
+                    }
                 }
             }
         }
 
-        Ok(tokens)
+        (tokens, self.diagnostics)
     }
 
     // ---------------------------- //
@@ -209,7 +215,7 @@ impl Lexer {
             "model" => K::Model,
             "enum" => K::Enum,
 
-            "function" | "coroutine"  | "event" => K::TaskType,
+            "function" | "coroutine"  | "event" | "initialiser" => K::TaskType,
             "object" | "struct" | "interface" | "repr" => K::ModelType,
             "monic" | "open" | "fixed" => K::Modifier,
 
@@ -236,6 +242,7 @@ impl Lexer {
             "skip" => K::Skip,
             "fallthrough" => K::FallThrough,
             "this" => K::This,
+            "super" => K::Super,
 
             "nil" => K::Nil,
             "as" => K::As,
@@ -248,6 +255,8 @@ impl Lexer {
             "in" => K::In,
             "with" => K::With,
             "members" => K::Members,
+            "inherits" => K::Inherits,
+            "implements" => K::Implements,
 
             _ => K::Identifier,
         };
