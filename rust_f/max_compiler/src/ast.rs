@@ -28,6 +28,13 @@ impl Span {
     pub fn warning(self, code: &'static str, message: impl Into<String>) -> MaxDiagnostic {
         MaxDiagnostic::new(Severity::Warning, code, message.into(), self)
     }
+    /// Returns if this Span matches `Span::default()`; (0, 0, 0, 0)
+    pub fn is_default(&self) -> bool {
+        self.start_line == 0
+            && self.start_column == 0
+            && self.end_line == 0
+            && self.end_column == 0
+    }
 
     /// Transforms this span into the equivalent of (`Pos`, `Pos`) for the LSP
     pub fn to_pos(self) -> ((u32, u32), (u32, u32)) {
@@ -59,6 +66,35 @@ pub enum TypeRef {
     List(Option<Box<TypeRef>>),
     Dictionary(Option<Box<TypeRef>>, Option<Box<TypeRef>>),
     Named(String),
+}
+
+impl TypeRef {
+    /// Converts this into string names that are represented in Max language
+    pub fn to_max_name(&self) -> String {
+        match self {
+            TypeRef::Int => "int".to_owned(),
+            TypeRef::Str => "string".to_owned(),
+            TypeRef::Float => "float".to_owned(),
+            TypeRef::Boolean => "boolean".to_owned(),
+            TypeRef::Coroutine => "coroutine".to_owned(),
+            TypeRef::List(l) => if let Some(elem) = l {
+                format!("list of {}", elem.to_max_name())
+            } else {"dynamic list".to_owned()},
+            TypeRef::Dictionary(k, v) => {
+                let keyvalue_sig = match (k, v) {
+                    (Some(kk), Some(vv)) =>
+                        format!("of ({}, {})", kk.to_max_name(), vv.to_max_name()),
+                    (None, Some(vv)) => format!("of (keyTypes, {})", vv.to_max_name()),
+                    (Some(kk), None) => format!("of ({}, dynamic)", kk.to_max_name()),
+                    (None, None) => String::new()
+                };
+                if !keyvalue_sig.is_empty() {
+                    format!("dictionary {}", keyvalue_sig)
+                } else { "keyTypes/dynamic dictionary".to_owned() }
+            }
+            TypeRef::Named(n) => n.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +189,7 @@ pub enum ExpressionKind {
 
     Variable(String),
     This,
+    Super,
 
     Binary { left: Box<Expression>, op: BinaryOp, right: Box<Expression> },
     Comparison { left: Box<Expression>, op: ComparisonOp, right: Box<Expression> },
@@ -163,6 +200,14 @@ pub enum ExpressionKind {
     MemberAccess { target: Box<Expression>, member: String },
     Callable { callee: Box<Expression>, arguments: Vec<Argument> },
     Lambda(Lambda),
+}
+
+/// Determines what kind of starter an Identifier Statement begins with
+#[derive(Debug, Clone, PartialEq)]
+pub enum IdentifierKind {
+    Identifier,
+    This,
+    Super
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -187,14 +232,15 @@ pub enum LambdaBody {
 
 /// For task definitions
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskKind { Function, Coroutine, Event }
+pub enum TaskKind { Function, Coroutine, Event, Initialiser }
 
 impl std::fmt::Display for TaskKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TaskKind::Function => write!(f, "function"),
             TaskKind::Coroutine => write!(f, "coroutine"),
-            TaskKind::Event => write!(f, "event")
+            TaskKind::Event => write!(f, "event"),
+            TaskKind::Initialiser => write!(f, "initialiser"),
         }
     }
 }
@@ -238,6 +284,26 @@ impl ModifierSet {
         };
         documentation
     }
+
+    /// Identical to `document`, but instead shows nothing if there are no modifiers at all.
+    pub fn max_representation(&self) -> String {
+        let mut representation = String::new();
+        if let Some(mutable) = self.mutability {
+            let name = match mutable {
+                Mutability::Fixed => "fixed"
+            };
+            representation += &format!(" {}", name);
+        }
+        if let Some(lifecycle) = self.lifecycle {
+            let name = match lifecycle {
+                Lifecycle::Monic => "monic",
+                Lifecycle::Open => "open"
+            };
+            representation += &format!(" {}", name);
+        }
+        
+        representation
+    }
 }
 
 /// Seperate from lib.rs, requires no struct
@@ -248,11 +314,27 @@ pub enum ParameterKind {
     Variadic
 }
 
+impl ParameterKind {
+    pub fn as_str(&self) -> &str {
+        match self {
+            ParameterKind::Required => "required",
+            ParameterKind::Optional => "optional",
+            ParameterKind::Variadic => "variadic"
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parameter {
     pub type_ref: Option<Spanned<TypeRef>>,
     pub name: Spanned<String>,
     pub kind: ParameterKind
+}
+
+impl Parameter {
+    pub fn full_span(&self) -> Span {
+        self.name.span.to(self.type_ref.clone().map_or(self.name.span, |t| t.span))
+    }
 }
 
 /**
@@ -295,7 +377,8 @@ pub enum Visibility {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Attributes {
     pub visibility: Option<Visibility>,
-    pub is_static: bool
+    pub is_static: bool,
+    pub is_override: bool
 }
 
 impl Attributes {
@@ -355,7 +438,7 @@ pub struct FieldMember {
 
 impl ModelMemberKind for FieldMember {
     fn to_name(&self) -> String {
-        self.declaration.name.clone()
+        self.declaration.name.node.clone()
     }
 }
 
@@ -368,7 +451,7 @@ pub struct TaskMember {
 
 impl ModelMemberKind for TaskMember {
     fn to_name(&self) -> String {
-        self.definition.name.clone()
+        self.definition.name.node.clone()
     }
 }
 
@@ -377,6 +460,31 @@ impl ModelMemberKind for TaskMember {
 pub enum ModelMember {
     Field(FieldMember),
     Task(TaskMember)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldInterfaceSpec {
+    pub name: Spanned<String>,
+    pub type_ref: Spanned<TypeRef>,
+    pub modifiers: ModifierSet,
+    pub is_static: bool
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskInterfaceSpec {
+    pub task_type: TaskKind,
+    pub name: Spanned<String>,
+    pub params: Vec<Parameter>,
+    pub return_type: Option<Spanned<TypeRef>>,
+    pub is_static: bool
+}
+
+/// An enum for the kinds of members that an interface can hold.
+/// Unlike `ModelMember`, the data stored in here is specific to interfacee member logic.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InterfaceMember {
+    Field(FieldInterfaceSpec),
+    Task(TaskInterfaceSpec)
 }
 
 /// This Definition is defined for *both* objects and structs. The
@@ -390,12 +498,27 @@ pub struct ObjectLikeDefinition {
     pub span: Span,
     /// Object parameters are equal to task parameters
     pub parameters: Vec<Parameter>,
-    pub members: Vec<ModelMember>
+    pub members: Vec<ModelMember>,
+    /// Holds the name of the **one** object this inherits from.
+    /// Structs *cannot* inherit from each other.
+    pub inherits: Option<Spanned<String>>,
+    /// Holds the names to all implemented interfaces for this object-like
+    pub implements: Vec<Spanned<String>>
+}
+
+/// Definition of an interface, where members are specs rather than
+/// direct instances.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterfaceDefinition {
+    pub name: Spanned<String>,
+    pub span: Span,
+    pub members: Vec<InterfaceMember>
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelDefinition {
     ObjectLike(ObjectLikeDefinition),
+    Interface(InterfaceDefinition)
 }
 
 /*
@@ -416,12 +539,11 @@ pub struct EnumMember {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Declaration {
-    pub name: String,
+    pub name: Spanned<String>,
     pub modifiers: ModifierSet,
     pub type_ref: Option<Spanned<TypeRef>>,
     pub value: Expression,
     pub resortable: Option<Expression>,
-    pub name_span: Span,
     pub full_span: Span
 }
 
@@ -510,12 +632,12 @@ pub struct MatchStatement {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskDefinition {
     pub kind: TaskKind,
-    pub name: String,
+    pub name: Spanned<String>,
     pub is_native: bool,
     pub parameters: Vec<Parameter>,
     pub return_type: Option<Spanned<TypeRef>>,
     pub body: Vec<Statement>,
-    pub name_span: Span
+    pub full_span: Span
 }
 
 #[derive(Debug, Clone, PartialEq)]
