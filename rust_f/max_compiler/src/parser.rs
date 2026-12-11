@@ -1,7 +1,5 @@
 use crate::{
-    ast::*,
-    error::{MaxDiagnostic, Severity},
-    token::{Token, TokenKind as K},
+    ast::*, error::{Fix, MaxDiagnostic, Severity}, token::{Token, TokenKind as K},
 };
 use crate::naming::Casing;
 
@@ -96,7 +94,8 @@ impl Parser {
         true
     }
 
-    /// Record a warning, and leave the token for normal parsing
+    /// Record a warning, and leave the token for normal parsing.
+    /// No fixes are given.
     fn warn_on(&mut self, kind: K, code: &'static str, message: impl Into<String>) -> bool {
         if !self.check(kind) { return false; }
 
@@ -159,7 +158,7 @@ impl Parser {
                 | K::Yield | K::While | K::For | K::Foreach | K::Do | K::Nil | K::As | K::Not
                 | K::And | K::Or | K::To | K::Step | K::Of | K::In | K::With
                 | K::Using | K::Enum | K::Modifier | K::Members | K::Break | K::Skip
-                | K::Match | K::Case | K::FallThrough
+                | K::Match | K::Case | K::FallThrough | K::Inherits | K::Implements
         )
     }
 
@@ -389,8 +388,9 @@ impl Parser {
 
             // Manually create 'this'
             K::This => self.parse_postfix(Expression::new(ExpressionKind::This, span)),
+            K::Super => self.parse_postfix(Expression::new(ExpressionKind::Super, span)),
 
-            _ => Err(token.span.error("factor-error", format!("Expected an expression, got '{}'", token.value))),
+            _ => Err(token.span.error("factor-error", format!("Expected a valid token, got '{}'", token.value))),
         }
     }
 
@@ -403,8 +403,12 @@ impl Parser {
                 // Most likely member accessing
                 Some(K::Dot) => {
                     self.pos += 1;
-                    let member = self.consume_member_name()?;
-                    expression = Expression::new(ExpressionKind::MemberAccess { target: Box::new(expression), member }, span);
+                    // Note that the member name's span is brought along
+                    let (member, member_span) = self.consume_member_name()?;
+                    expression = Expression::new(
+                        ExpressionKind::MemberAccess { target: Box::new(expression), member },
+                        span.to(member_span),
+                    );
                 }
 
                 // Most likely indexing
@@ -427,10 +431,10 @@ impl Parser {
 
     /// Consumes a member name by ensuring it is a valid contextual keyword (see `is_contextual_keyword()`),
     /// otherwise erring
-    fn consume_member_name(&mut self) -> Result<String, MaxDiagnostic> {
+    fn consume_member_name(&mut self) -> Result<(String, Span), MaxDiagnostic> {
         let token = self.consume()?;
         if token.kind == K::Identifier || Self::is_contextual_keyword(token.kind) {
-            Ok(token.value)
+            Ok((token.value, token.span))
         } else {
             Err(token.span.error(
                 "missing-member-identifier",
@@ -453,10 +457,8 @@ impl Parser {
     The parser deliberately does NOT check the names. It cannot know the callee's
     parameters, so everything is checked later in `bind_arguments`.
     */
-    fn parse_task_call(&mut self, callee: Expression) -> Result<Expression, MaxDiagnostic> {
-        self.expect::<&str>(K::LeftParenthesis, None)?;
-
-        let span: Span = self.current_safe()?.span;
+    fn parse_task_call(&mut self, mut callee: Expression) -> Result<Expression, MaxDiagnostic> {
+        let start_span = self.expect::<&str>(K::LeftParenthesis, None)?.span;
 
         // Each arg is assigned to it's name
         let mut arguments: Vec<Argument> = Vec::new();
@@ -478,7 +480,11 @@ impl Parser {
                 if !self.eat(K::Comma) { break; }
             }
         }
-        self.expect(K::RightParenthesis, Some("Expected a right parenthesis to close a left parenthesis"))?;
+        let end_span = self.expect(K::RightParenthesis, Some("Expected a right parenthesis to close a left parenthesis"))?.span;
+        let span  = start_span.to(end_span);
+
+        // Modify so that the span matches
+        callee.span = callee.span.to(span);
 
         Ok(Expression::new(ExpressionKind::Callable { callee: Box::new(callee), arguments }, span))
     }
@@ -731,7 +737,7 @@ impl Parser {
 
         let kind: StatementKind = match token.kind {
             K::Decl => StatementKind::Declaration(self.parse_declaration()?),
-            K::Def => StatementKind::TaskDefinition(self.parse_definition()?),
+            K::Def => StatementKind::TaskDefinition(self.parse_task_definition()?),
             K::Model => StatementKind::Model(self.parse_model()?),
             K::Say => {
                 self.pos += 1;
@@ -757,8 +763,10 @@ impl Parser {
                 StatementKind::FallThrough
             }
 
-            K::Identifier => self.parse_identifier_statement(false)?,
-            K::This => self.parse_identifier_statement(true)?,
+            K::Identifier => self.parse_identifier_statement(IdentifierKind::Identifier)?,
+            K::This => self.parse_identifier_statement(IdentifierKind::This)?,
+            K::Super => self.parse_identifier_statement(IdentifierKind::Super)?,
+
             K::Enum => StatementKind::Enum(self.parse_enum()?),
 
             K::Return => {
@@ -816,7 +824,12 @@ impl Parser {
 
     /// Checks for if the current token and the next token are of the same kind,
     /// returning a diagnostic if so
-    fn double_token_check(&self, kind: K, code: &'static str, message: impl Into<String>) -> Result<(), MaxDiagnostic> {
+    fn double_token_check(
+        &self, kind: K, code: &'static str, message: impl Into<String>,
+        fix_title: &'static str, fix_text: &'static str
+    )
+        -> Result<(), MaxDiagnostic>
+    {
         let Some(first) = self.current() else { return Ok(()); };
         let binding = Token::empty();
         let second = self.tokens.get(self.pos + 1).unwrap_or(&binding);
@@ -828,27 +841,31 @@ impl Parser {
                 first.span.start_line, first.span.start_column, second.span.end_line, second.span.end_column
             );
 
-            return Err(MaxDiagnostic::new(Severity::Error, code, message.into(), span));
+            return Err(
+                MaxDiagnostic::new(Severity::Error, code, message.into(), span)
+                .self_fix(Fix::replace(fix_title, Span::default(), fix_text))
+            );
         }
         Ok(())
     }
 
-    /// A statement starting with an identifier: an assignment or a bare task call
-    fn parse_identifier_statement(&mut self, is_this: bool) -> Result<StatementKind, MaxDiagnostic> {
+    /// A statement starting with an identifier: an assignment or a bare task call.
+    /// `is_inst_ref`
+    fn parse_identifier_statement(&mut self, identifier_kind: IdentifierKind) -> Result<StatementKind, MaxDiagnostic> {
         let target: Token;
-        if is_this {
+        match &identifier_kind {
+            IdentifierKind::Identifier => target = self.expect::<&str>(K::Identifier, None)?,
             // is this this?
-            target = self.expect::<&str>(K::This, None)?;
-        } else {
-            target = self.expect::<&str>(K::Identifier, None)?;
+            IdentifierKind::This => target = self.expect::<&str>(K::This, None)?,
+            IdentifierKind::Super => target = self.expect::<&str>(K::Super, None)?
         }
         let span = target.span;
         let name = target.value;
         // Start with 'this' or a normal variable
-        let start = if is_this {
-            ExpressionKind::This
-        } else {
-            ExpressionKind::Variable(name)
+        let start = match &identifier_kind {
+            IdentifierKind::Identifier => ExpressionKind::Variable(name),
+            IdentifierKind::This => ExpressionKind::This,
+            IdentifierKind::Super => ExpressionKind::Super
         };
         let target = self.parse_postfix(Expression::new(start, span))?;
 
@@ -859,8 +876,10 @@ impl Parser {
         }
 
         // '++' and '--' are not allowed in Max \\
-        self.double_token_check(K::Plus, "plus-plus-usage", "Use '+=' instead")?;
-        self.double_token_check(K::Minus, "minus-minus-usage", "Use '-=' instead")?;
+        self.double_token_check(K::Plus, "plus-plus-usage", "Max has no increment operator; Use '+=' instead",
+            "Use '+='", " += 1")?;
+        self.double_token_check(K::Minus, "minus-minus-usage", "Max has no decrement operator; Use '-=' instead",
+            "Use '-=", " -= 1")?;
 
         if matches!(target.kind, ExpressionKind::Callable { .. }) {
             return Ok(StatementKind::Expression(target));
@@ -872,32 +891,12 @@ impl Parser {
     pub fn parse_declaration(&mut self) -> Result<Declaration, MaxDiagnostic> {
         let decl_span = self.expect::<&str>(K::Decl, None)?.span;
 
-        let mut modifiers = ModifierSet::default();
-        while self.check(K::Modifier) {
-            let token = self.consume()?;
-            // We check for modifiers...
-            match token.value.as_str() {
-                "fixed" => {
-                    if modifiers.mutability.is_some() {
-                        return Err(token.span.error("mutability-overload", "Cannot have more than one mutability modifier on a variable declaration."));
-                    }
-                    modifiers.mutability = Some(Mutability::Fixed);
-                }
-
-                "open" | "monic" => {
-                    if modifiers.lifecycle.is_some() {
-                        return Err(token.span.error("lifecycle-overload", "Cannot have more than one lifecycle modifier on a variable declaration."));
-                    }
-                    modifiers.lifecycle = Some(if token.value == "open" { Lifecycle::Open } else { Lifecycle::Monic });
-                }
-
-                _ => unreachable!("The Lexer only produces modifier tokens for fixed, open and static"),
-            }
-        }
+        let modifiers = self.parse_declaration_modifiers()?;
 
         let name_token = self.expect(K::Identifier, Some("A valid name must be entered after the modifiers in a declaration"))?;
         let name_span = name_token.span;
-        let name = name_token.value;
+        let node = name_token.value;
+        let name = Spanned { node, span: name_span };
 
         let type_ref = if self.eat(K::As) { Some(self.parse_span_type()?) } else { None };
 
@@ -936,7 +935,34 @@ impl Parser {
 
         let full_span = decl_span.to(final_span);
 
-        Ok(Declaration { name, modifiers, type_ref, value, resortable, name_span, full_span})
+        Ok(Declaration { name, modifiers, type_ref, value, resortable, full_span})
+    }
+
+    fn parse_declaration_modifiers(&mut self) -> Result<ModifierSet, MaxDiagnostic> {
+        let mut modifiers: ModifierSet = ModifierSet::default();
+        while self.check(K::Modifier) {
+            let token = self.consume()?;
+            // We check for modifiers...
+            match token.value.as_str() {
+                "fixed" => {
+                    if modifiers.mutability.is_some() {
+                        return Err(token.span.error("mutability-overload", "Cannot have more than one mutability modifier on a variable declaration."));
+                    }
+                    modifiers.mutability = Some(Mutability::Fixed);
+                }
+
+                "open" | "monic" => {
+                    if modifiers.lifecycle.is_some() {
+                        return Err(token.span.error("lifecycle-overload", "Cannot have more than one lifecycle modifier on a variable declaration."));
+                    }
+                    modifiers.lifecycle = Some(if token.value == "open" { Lifecycle::Open } else { Lifecycle::Monic });
+                }
+
+                _ => unreachable!("The Lexer only produces modifier tokens for fixed, open and static"),
+            }
+        }
+
+        Ok(modifiers)
     }
 
     fn parse_if(&mut self) -> Result<IfStatement, MaxDiagnostic> {
@@ -1035,9 +1061,15 @@ impl Parser {
         let name_token = self.expect(K::Identifier, Some("Type a variable name first after 'for'"))?;
         // Even in a for statement, we need a name span...
         let name_span = name_token.span;
-        let name = name_token.value;
+        let node = name_token.value;
+        let name = Spanned { node, span: name_span };
 
-        self.forbid(K::In, "for-in", "'for' counts between numbers, use `foreach x in` to iterate over a collection")?;
+        match self.forbid(K::In, "for-in", "'for' counts between numbers, use `foreach x in` to iterate over a collection") {
+            Ok(()) => {},
+            Err(diag) => return Err(
+                diag.self_fix(Fix::replace("Use 'to' instead", Span::default(), "to"))
+            )
+        }
 
         self.expect(K::Equals, Some("Expected '=' to assign the variable name a value"))?;
         let start = self.parse_expression()?;
@@ -1072,7 +1104,6 @@ impl Parser {
             type_ref: None,
             value: start,
             resortable: None,
-            name_span,
             full_span
         };
 
@@ -1265,14 +1296,14 @@ impl Parser {
         for i in 0..params.len() {
             match &params[i].kind {
                 ParameterKind::Required => if seen_optional {
-                    return Err(MaxDiagnostic::new(Severity::Error, "required-after-optional", format!("Required parameter '{}' cannot follow an optional parameter", params[i].name.node), params[i].name.span));
+                    return Err(MaxDiagnostic::new(Severity::Error, "required-after-optional", format!("Required parameter '{}' cannot follow an optional parameter", params[i].name.node), params[i].full_span()));
                 }
 
                 ParameterKind::Optional => seen_optional = true,
 
                 // If it is not the last param
                 ParameterKind::Variadic => if i != params.len() - 1 {
-                    return Err(MaxDiagnostic::new(Severity::Error, "required-after-optional", format!("Variadic parameter '{}' must be the last parameter", params[i].name.node), params[i].name.span));
+                    return Err(MaxDiagnostic::new(Severity::Error, "variadic-not-last", format!("Variadic parameter '{}' must be the last parameter", params[i].name.node), params[i].full_span()));
                 }
             }
         }
@@ -1280,17 +1311,15 @@ impl Parser {
         Ok(())
     }
 
-    /// Parses parameters, this always begins by expecting a left parenthesis
-    pub fn parse_parameters(&mut self) -> Result<Vec<Parameter>, MaxDiagnostic> {
-        self.expect::<&str>(K::LeftParenthesis, None)?;
-
+    /// Parses parameters, this always begins by expecting a left parenthesis.\
+    /// The returned params are also bundled with the params span. Pretty neat.
+    pub fn parse_parameters(&mut self) -> Result<(Vec<Parameter>, Span), MaxDiagnostic> {
+        let start_span = self.expect::<&str>(K::LeftParenthesis, None)?.span;
         let mut parameters = Vec::new();
-        if self.eat(K::RightParenthesis) {
-            return Ok(parameters);
-        }
 
-        loop {
-            let token = self.expect(K::Identifier, Some("A comma in parameters indicates another parameter name"))?;
+        // This while check automatically stops when params are '()'
+        while !self.check(K::RightParenthesis) {
+            let token = self.expect(K::Identifier, Some("Expected a valid parameter identifier"))?;
             let span = token.span;
             let name = Spanned { node: token.value, span};
             let mut kind: ParameterKind = ParameterKind::Required;
@@ -1312,14 +1341,15 @@ impl Parser {
                 break;
             }
         }
-        self.expect(K::RightParenthesis, Some("Expected ')' to end parameters"))?;
+        let end_span = self.expect(K::RightParenthesis, Some("Expected ')' to end parameters"))?.span;
+        let final_span = start_span.to(end_span);
 
         Self::validate_parameter_order(&parameters)?;
 
-        Ok(parameters)
+        Ok((parameters, final_span))
     }
 
-    fn parse_definition(&mut self) -> Result<TaskDefinition, MaxDiagnostic> {
+    fn parse_task_definition(&mut self) -> Result<TaskDefinition, MaxDiagnostic> {
         let def_span = self.expect::<&str>(K::Def, None)?.span;
 
         let mut is_native = false;
@@ -1339,28 +1369,43 @@ impl Parser {
 
         // We don't check the kind_token here, it's already checked for it's value afterwards
         let kind_token = self.expect::<&str>(K::TaskType, None)?;
-        let kind = match kind_token.value.as_str() {
-            "function" => TaskKind::Function,
-            "coroutine" => TaskKind::Coroutine,
-            "event" => TaskKind::Event,
-            other => return Err(kind_token.span.error("unknown-tasktype", format!("Unknown task type '{other}'"))),
-        };
+        let kind = Self::get_tasktype(&kind_token)?;
 
-        let name_token = self.expect(K::Identifier, Some("Required to give a task definition a name"))?;
+        let name_token = if kind != TaskKind::Initialiser {
+            self.expect(K::Identifier, Some("Required to give a task definition a name"))?
+        } else { Token::empty() };
         let name_span = name_token.span;
         let name = name_token.value;
+        let name = Spanned { node: name, span: name_span };
 
         let parameters: Vec<Parameter> =
         // '=>'
         if self.eat(K::EvaluateTo) {
             Vec::new() // No params by default
         } else if self.check(K::With) {
-            let with = self.consume()?;
+            let with_span = self.consume()?.span;
+            let (params, param_span) = self.parse_parameters()?;
+            let total_span = with_span.to(param_span);
+
             if kind == TaskKind::Coroutine {
-                return Err(with.span.error("param-coroutine", "Coroutines cannot intake parameters."));
+                return Err(
+                    total_span.error("param-coroutine", "Coroutines cannot intake parameters.")
+                    .self_fix(Fix::replace("Use '=>'", Span::default(), "=>"))
+                );
+            } else if kind == TaskKind::Initialiser {
+                return Err(
+                    total_span.error("param-initialiser", "Initialisers cannot intake parameters.")
+                    .self_fix(Fix::replace("Use '=>'", Span::default(), "=>"))
+                );
+            } else if params.is_empty() {
+                // Warning => don't break the program, just record
+                self.diagnostics.push(
+                    total_span.warning("parameterless-task", "This task intakes no parameters. You can shorten the syntax.")
+                    .self_fix(Fix::replace("Use '=>'", Span::default(), "=>"))
+                );
             }
 
-            self.parse_parameters()?
+            params
         } else {
             return Err(self.error_here("task-param-syntax-error", "Expected a task name to be followed by '=>' or parameters ('with')"));
         };
@@ -1371,18 +1416,21 @@ impl Parser {
             None
         };
 
-        if self.eat(K::Semicolon) {
+        if self.check(K::Semicolon) {
             if !is_native {
-                return Err(self.error_here("non-native-task-semicolon", "Cannot use a semicolon to show an empty body for a none-native task"));
+                self.eat(K::Semicolon);
+                return Err(self.error_here("non-native-task-semicolon", "Cannot use a semicolon to show an empty body for an initialisable task"));
             }
             else {
-                return Ok(TaskDefinition { kind, name, is_native, parameters, return_type, body: vec![], name_span });
+                let final_span = self.consume()?.span;
+                let span = def_span.to(final_span);
+                return Ok(TaskDefinition { kind, name, is_native, parameters, return_type, body: vec![], full_span: span });
             }
         }
 
         self.expect(K::Do, Some("Start a task body with 'do'"))?;
         let body = self.parse_block(&[K::ConcludeStatement], def_span)?;
-        self.expect_conclusion("Expected a 'conclude' to end a task body")?;
+        let final_span = self.expect_conclusion("Expected a 'conclude' to end a task body")?.span;
 
         // Native checks!
         if is_native {
@@ -1393,8 +1441,19 @@ impl Parser {
                 return Err(kind_token.span.error("non-empty-native-task", "A native definition must have an empty body"));
             }
         }
+        let span = def_span.to(final_span);
 
-        Ok(TaskDefinition { kind, name, is_native, parameters, return_type, body, name_span })
+        Ok(TaskDefinition { kind, name, is_native, parameters, return_type, body, full_span: span })
+    }
+
+    fn get_tasktype(token: &Token) -> Result<TaskKind, MaxDiagnostic> {
+        match token.value.as_str() {
+            "function" => Ok(TaskKind::Function),
+            "coroutine" => Ok(TaskKind::Coroutine),
+            "event" => Ok(TaskKind::Event),
+            "initialiser" => Ok(TaskKind::Initialiser),
+            other => Err(token.span.error("unknown-tasktype", format!("Unknown task type '{other}'"))),
+        }
     }
 
     fn parse_model(&mut self) -> Result<ModelDefinition, MaxDiagnostic> {
@@ -1411,6 +1470,12 @@ impl Parser {
                 let r#struct = self.parse_object_like(true)?;
 
                 Ok(ModelDefinition::ObjectLike(r#struct))
+            }
+
+            "interface" => {
+                let interface = self.parse_interface()?;
+
+                Ok(ModelDefinition::Interface(interface))
             }
 
             _ => return Err(model_type.span.error("unsupported-model-type", format!("Model type '{}' is not supported yet", model_type.value)))
@@ -1431,12 +1496,87 @@ impl Parser {
         if self.eat(K::EvaluateTo) {
             Vec::new() // No params by default
         } else if self.check(K::With) {
-            self.eat(K::With);
-            self.parse_parameters()?
+            let with_span = self.consume()?.span;
+            let (params, param_span) = self.parse_parameters()?;
+            let total_span = with_span.to(param_span);
+
+            if params.is_empty() {
+                self.diagnostics.push(
+                    total_span.warning(
+                        "parameterless-object-like",
+                        format!("This {} intakes no parameters. You can shorten the syntax.",
+                                        if is_struct { "struct" } else { "object" }
+                        ))
+                    .self_fix(Fix::replace("Use '=>'", Span::default(), "=>"))
+                );
+            }
+
+            params
         } else {
-            return Err(self.error_here("object-like-param-syntax-error", format!("Expected an {} name to be followed by '=>' or parameters ('with')", to_name.to_lowercase())));
+            return Err(self.error_here("object-like-param-syntax-error", format!("Expected {} name to be followed by '=>' or parameters ('with')", to_name.to_lowercase())));
         };
 
+        let mut inherits: Option<Spanned<String>> = None;
+        let mut implements: Vec<Spanned<String>> = Vec::new();
+
+        // Inheritance and implementation!
+        while !self.check(K::Members) {
+            let now = self.consume()?;
+            match &now.kind {
+                K::Inherits => {
+                    let inheritable = self.expect(K::Identifier, Some("Object to inherit from must have a valid name"))?;
+                    let span = now.span.to(inheritable.span);
+
+                    // Structs = no inheritance!
+                    if is_struct {
+                        return Err(span.error("invalid-inheritance", "Structs cannot inherit eachother or objects"));
+                    }
+                    if inherits.is_some() {
+                        return Err(span.error("inheritance-overload", "Cannot inherit from more than one object"));
+                    }
+
+                    inherits = Some(Spanned {
+                        node: inheritable.value,
+                        span: inheritable.span
+                    });
+                }
+            
+                K::Implements => {
+                    // We'll allow an optional comma at the end, but we don't allow a hanging 'and'
+                    loop {
+                        let implementable = self.expect(K::Identifier, Some("Interface to implement must have a valid name"))?;
+                        let span = implementable.span;
+                        // Error for duplicates here, the resources are already at our hands!
+                        if implements.iter().any(|imp| imp.node == implementable.value) {
+                            return Err(span.error("implement-duplicate-interface",
+                                format!("Interface '{}' is already implemented on this object", implementable.value)));
+                        }
+                        implements.push(Spanned {
+                            node: implementable.value,
+                            span
+                        });
+
+                        if !self.eat(K::And) {
+                            break;
+                        }
+                    }
+                    self.eat(K::Comma);
+                }
+
+                _ => return Err(
+                    now.span.error(
+                        "unknown-object-like-attributer",
+                        // Very curiously specific error message, but why not?
+                        format!(
+                            "Unknown attributer '{}'; Use {} to attribute {}",
+                            now.value,
+                            if is_struct { "'implements'" } else { "'implements' or 'inherits'" },
+                            if is_struct { "a struct" } else { "an object" }
+                        )
+                    )
+                )
+            }
+        }
         let members_span = self.expect(K::Members, Some(format!("{} definition members are started by \"members\"", to_name)))?.span;
 
         let (members, end_span): (Vec<ModelMember>, Span) = self.parse_object_like_members(is_struct)?;
@@ -1446,7 +1586,9 @@ impl Parser {
             name: Spanned { node: name_token.value, span: name_token.span },
             span: members_span.to(end_span),
             parameters,
-            members
+            members,
+            inherits,
+            implements
         };
 
         Ok(object)
@@ -1461,13 +1603,17 @@ impl Parser {
         let mut members: Vec<ModelMember> = Vec::new();
 
         while !self.check(K::ConcludeStatement) {
-            let attributes: Attributes = self.parse_attributes(!is_struct)?;
+            let attributes: Attributes = self.parse_attributes(!is_struct, false)?;
             let now = self.current_safe()?;
             let model_member: ModelMember = match &now.kind {
                 K::Decl => ModelMember::Field(FieldMember { attributes, declaration: self.parse_declaration()? }),
-                K::Def => ModelMember::Task(TaskMember { attributes, definition: self.parse_definition()? }),
+                K::Def => ModelMember::Task(TaskMember { attributes, definition: self.parse_task_definition()? }),
 
-                _ => return Err(now.span.error("invalid-object-like-member", format!("Cannot create an {} member from '{}'", to_name, now.value)))
+                _ => return Err(
+                    self.error_here("invalid-object-like-member", format!("Cannot create an {} member from '{}'", to_name, now.value))
+                        .self_fix(Fix::replace("Initialise Declaration", Span::default(), "decl name"))
+                        .self_fix(Fix::replace("Initialise Task Definition", Span::default(), "def function name"))
+                    )
             };
 
             members.push(model_member);
@@ -1487,9 +1633,12 @@ impl Parser {
     /// #[private]
     /// ...
     /// ```
-    fn parse_attributes(&mut self, allow_static: bool) -> Result<Attributes, MaxDiagnostic> {
+    /// 
+    /// Static attributes can be disabled by inputting false for `allow_static` (for **structs**).
+    /// If parsing specifically interface specs, then enable `interface_specs` (*second arg*).
+    fn parse_attributes(&mut self, allow_static: bool, interface_specs: bool) -> Result<Attributes, MaxDiagnostic> {
         // Start as default, so if no '#' is found, then fall through anyway
-        let mut attributes: Attributes = Attributes { visibility: None, is_static: false };
+        let mut attributes: Attributes = Attributes { visibility: None, is_static: false, is_override: false };
 
         // NOW we loop!
         // Looping means consecutive attributes work together on one field
@@ -1505,17 +1654,31 @@ impl Parser {
                         attributes.visibility = Some(Visibility::Public);
                     } else { return Err(found.span.error("duplicate-visibility", "Visibility attribute is already given")); }
                     "private" => if attributes.visibility.is_none() {
+                        if interface_specs {
+                            return Err(found.span.error("interface-specified", format!("Interface specifier must be public")));
+                        }
                         attributes.visibility = Some(Visibility::Private);
                     } else { return Err(found.span.error("duplicate-visibility", "Visibility attribute is already given")); }
                     "protected" => if attributes.visibility.is_none() {
+                        if interface_specs {
+                            return Err(found.span.error("interface-specified", format!("Interface specifier must be public")));
+                        }
                         attributes.visibility = Some(Visibility::Protected);
                     } else { return Err(found.span.error("duplicate-visibility", "Visibility attribute is already given")); }
                     
                     "static" => if allow_static {
                         if !attributes.is_static {
                             attributes.is_static = true;
-                        } else { return Err(found.span.error("duplicate-static", "Static attribute is already given"));}
+                        } else { return Err(found.span.error("duplicate-static", "Static attribute is already given")); }
                     } else { return Err(found.span.error("static-not-allowed", "Cannot apply a static attribute for structs")); }
+
+                    "override" => if !attributes.is_override {
+                        if interface_specs {
+                            return Err(found.span.error("interface-specified", format!("Interface specifier cannot be set as override in definition")));
+                        }
+                        attributes.is_override = true
+                    }
+                    else { return Err(found.span.error("duplicate-override", "Override attribute is already given")); }
 
                     _ => return Err(found.span.error("unknown-attribute", format!("Unknown attribute given: '{}'", found.value)))
                 }
@@ -1530,6 +1693,107 @@ impl Parser {
         }
 
         Ok(attributes)
+    }
+
+    fn parse_interface(&mut self) -> Result<InterfaceDefinition, MaxDiagnostic> {
+        let name = self.expect(K::Identifier, Some("An interface definition must be given a name"))?;
+        // Cool restrictions
+        self.forbid(K::With, "parameters-in-interface", "An interface cannot have parameters specified")?;
+        self.expect(K::EvaluateTo, Some("Use '=>' when defining an interface"))?;
+        self.expect(K::Members, Some("Interface definition members are started by \"members\""))?;
+
+        let (members, end_span) = self.parse_interface_members()?;
+        let span = name.span.to(end_span);
+
+        Ok(InterfaceDefinition {
+            name: Spanned { node: name.value, span: name.span },
+            members: members,
+            span
+        })
+    }
+
+    /// Parses an interface model's members, returning both the vector of members,
+    /// and the end span of the member's (i.e. `conclude` of the model)
+    fn parse_interface_members(&mut self) -> Result<(Vec<InterfaceMember>, Span), MaxDiagnostic> {
+        let mut interface_members: Vec<InterfaceMember> = Vec::new();
+
+        while !self.check(K::ConcludeStatement) {
+            self.forbid(K::Hashtag, "attribute-in-interface", "You cannot apply attributes to interface members")?;
+            let member_starter = self.current_safe()?;
+            match &member_starter.kind {
+                K::Decl => interface_members.push(InterfaceMember::Field(self.parse_field_member_spec()?)),
+                K::Def => interface_members.push(InterfaceMember::Task(self.parse_task_member_spec()?)),
+                
+                _ => return Err(
+                    self.error_here("invalid-interface-member", format!("Cannot create an interface member from '{}'", member_starter.value))
+                        .self_fix(Fix::replace("Initialise Field Spec", Span::default(), "decl name as type;"))
+                        .self_fix(Fix::replace("Initialise Task Spec", Span::default(), "def function name;"))
+                    )
+            }
+        }
+        let end_span = self.expect_conclusion("Expected 'conclude' to end an interface model definition")?.span;
+
+        Ok((interface_members, end_span))
+    }
+
+    fn parse_field_member_spec(&mut self) -> Result<FieldInterfaceSpec, MaxDiagnostic> {
+        // Only public is allowed in interface specs anyways
+        let is_static = self.parse_attributes(true, true)?.is_static;
+        self.expect::<&str>(K::Decl, None)?;
+        let modifiers = self.parse_declaration_modifiers()?;
+        let name = self.expect(K::Identifier, Some("Field Specifier must have a name"))?;
+        let name = Spanned { span: name.span, node: name.value };
+        self.expect(K::As, Some("A field specifier must have it's type specified. Start with 'as'"))?;
+        let type_ref = self.parse_span_type()?;
+        // Optional semicolons are totally allowed!
+        self.eat(K::Semicolon);
+
+        Ok(FieldInterfaceSpec {
+            name,
+            type_ref,
+            modifiers,
+            is_static
+        })
+    }
+
+    fn parse_task_member_spec(&mut self) -> Result<TaskInterfaceSpec, MaxDiagnostic> {
+        let is_static = self.parse_attributes(true, true)?.is_static;
+        self.expect::<&str>(K::Def, None)?;
+        let kind_token = self.expect(K::TaskType, Some("Expected a valid tasktype in a Task Specifier"))?;
+        let task_type = if let kind = Self::get_tasktype(&kind_token)? && kind != TaskKind::Initialiser { kind }
+        else { return Err(kind_token.span.error("invalid-task-specifier-kind", "Task specifier can not be an initialiser")); };
+        let name = self.expect(K::Identifier, Some("Task Specifier must have a name"))?;
+
+        self.reject(K::EvaluateTo, "useless-evaluator", "Task specifiers have no bodies; The '=>' is pointless");
+        if self.eat(K::With) {
+            let (params, _) = self.parse_parameters()?;
+            let mut return_type = None;
+            if self.eat(K::Return) {
+                return_type = Some(self.parse_span_type()?);
+            }
+            
+            self.forbid(K::Do, "bodied-task-specifier", "A task specifier can never have a body")?;
+            self.eat(K::Semicolon);
+
+            return Ok(TaskInterfaceSpec {
+                task_type,
+                name: Spanned { node: name.value, span: name.span },
+                params,
+                return_type,
+                is_static
+            });
+        }
+        // Code name is a little off...
+        self.forbid(K::Do, "bodied-task-specifier", "A task specifier can never have a body")?;
+        self.eat(K::Semicolon);
+
+        Ok(TaskInterfaceSpec {
+            task_type,
+            name: Spanned { node: name.value, span: name.span },
+            params: Vec::new(),
+            return_type: None,
+            is_static
+        })
     }
 
     fn parse_enum(&mut self) -> Result<EnumDefinition, MaxDiagnostic> {
@@ -1624,7 +1888,7 @@ impl Parser {
 
         // Push members in to allow grabbing specific things from a module
         let mut members = Vec::new();
-        while !self.check(K::Semicolon) {
+        while self.eat(K::Semicolon) || !self.check(K::Comma) {
             self.expect(K::Dot, Some("Expected a dot for member access. Use ';' to end the using statement"))?;
             members.push(self.expect(K::Identifier, Some("A dot indicates a name to member access from a module"))?.value);
         }

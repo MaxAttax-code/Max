@@ -1,18 +1,16 @@
 use std::{
-    cell::{Cell}, collections::{HashMap, HashSet}, sync::Arc,
+    cell::Cell, collections::{HashMap, HashSet}, sync::Arc,
 };
 
-use max_bytecode::{self as bc, FieldInfo, MethodInfo};
+use max_bytecode::self as bc;
 
-use crate::{ast::*, error::MaxDiagnostic};
+use crate::{ast::*, error::{Fix, MaxDiagnostic}};
 
 fn error(span: Span, code: &'static str, message: impl Into<String>) -> MaxDiagnostic {
     MaxDiagnostic::new(crate::error::Severity::Error, code, message.into(), span)
 }
 
-// ---------------------------- //
-// ----- SHARED CONTEXT ------- //
-// ---------------------------- //
+/* #region SHARED CONTEXT */
 
 // When we say shared, think of the keyword 'using'
 
@@ -36,6 +34,7 @@ Types are still checked at runtime by the VM, so they are not copied here.
 #[derive(Debug, Clone)]
 pub struct ParamSignature { pub name: String, pub kind: ParameterKind }
 
+/* #region MONIC SUMMARIES */
 
 /// Summarizes whether a task can return monic data and which parameters it may forward.
 /// 
@@ -76,6 +75,7 @@ impl MonicOrigin {
         // What is THAT? Why of course the bits-OR operator!'
         // [Do not always trust random links, check them first]
         // Search it up: https://www.geeksforgeeks.org/dsa/complete-reference-for-bitwise-operators-in-programming-coding/#2-bitwise-or-operator-
+        // Tbh monicity should be a real english dictionary word though
         self.always_monic |= other.always_monic;
         self.forwarded_parameters.extend(other.forwarded_parameters);
     }
@@ -88,6 +88,8 @@ impl MonicReturnSummary {
         self.forwarded_parameters.extend(other.forwarded_parameters);
     }
 }
+
+/* #endregion */
 
 /**
 This struct is essentially the ANSWER to the puzzle "which argument feeds which parameter".
@@ -114,6 +116,8 @@ struct Binding {
     variadic: Vec<usize>,
 }
 
+/* #region COMPILER CONTEXT */
+
 #[derive(Debug, Clone)]
 pub enum SymbolInfo {
     Task(Vec<ParamSignature>),
@@ -121,6 +125,7 @@ pub enum SymbolInfo {
     Event { parameters: Vec<ParamSignature> },
     Enum(Vec<EnumMember>),
     ObjectLike(ObjectLikeSignature),
+    Interface(InterfaceStructure)
 }
 
 /**
@@ -150,16 +155,18 @@ impl SymbolTable {
         for statement in statements {
             match &statement.kind {
                 StatementKind::TaskDefinition(task) => match task.kind {
-                    TaskKind::Function => { contents.insert(task.name.clone(), SymbolInfo::Task(signature_of_task(task))); }
-                    TaskKind::Coroutine => { contents.insert(task.name.clone(), SymbolInfo::Coroutine); }
+                    TaskKind::Function => { contents.insert(task.name.node.clone(), SymbolInfo::Task(signature_of_task(task))); }
+                    TaskKind::Coroutine => { contents.insert(task.name.node.clone(), SymbolInfo::Coroutine); }
                     TaskKind::Event => {
                         if let SymbolInfo::Event { parameters } = contents
-                            .entry(task.name.clone())
+                            .entry(task.name.node.clone())
                             .or_insert(SymbolInfo::Event { parameters: Vec::new() })
                         {
                             parameters.extend(signature_of_task(task));
                         }
-                    }
+                    },
+                    // Ignore; At compile time they'll be acknowledged as errors
+                    TaskKind::Initialiser => {}
                 },
 
                 StatementKind::Enum(definition) => {
@@ -169,6 +176,8 @@ impl SymbolTable {
                 StatementKind::Model(model) => match model {
                     ModelDefinition::ObjectLike(object) =>
                         { contents.insert(object.name.node.clone(), SymbolInfo::ObjectLike(ObjectLikeSignature::from_definition(object))); }
+                    ModelDefinition::Interface(interf) =>
+                        { contents.insert(interf.name.node.clone(), SymbolInfo::Interface(InterfaceStructure::from_definition(interf))); },
                 },
 
                 _ => {}
@@ -239,12 +248,21 @@ impl CompileContext {
     }
 }
 
+/* #endregion */
+
+/* #endregion */
+
 // ---------------------------- //
 // --------- COMPILER --------- //
 // ---------------------------- //
 
+/* #region COMPILER STRUCTS/ENUMS */
+
+/// Besides holding the variable's modifiers, this also
+/// holds the declaration's name-span.
 #[derive(Debug, Clone, Copy, Default)]
 struct VarInfo {
+    name_span: Span,
     /// Declared with `open`, so it may be shadowed
     open: bool,
     /// Declared with `monic`, so it cannot be involved in assignments
@@ -259,12 +277,32 @@ enum NodeKind {
     Member,
 }
 
-/// What kind of member of a model
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What kind of member of a model;
+/// Comparing the actual member kinds requires using
+/// `tag()` to represent the `MemberKindTag`
+#[derive(Debug, Clone, Copy)]
 pub enum MemberKind {
+    Field(ModifierSet),
+    Task
+}
+
+impl MemberKind {
+    fn tag(&self) -> MemberKindTag {
+        match self {
+            Self::Field(_) => MemberKindTag::Field,
+            Self::Task => MemberKindTag::Task
+        }
+    }
+}
+
+/// The actual member kind tag allowing easy comparing
+/// between model members
+#[derive(PartialEq, Eq)]
+enum MemberKindTag {
     Field,
     Task
 }
+
 
 /// Holds the signature of a member. It holds
 /// it's attributes and name, but also it's `MemberKind`
@@ -274,26 +312,36 @@ pub struct MemberSignature {
     pub name: String,
     pub kind: MemberKind,
     pub is_static: bool,
-    pub visibility: Visibility
+    pub is_override: bool,
+    pub visibility: Visibility,
+    /// *Where* this member originates if inherited
+    pub inherited_from: Option<String>
 }
 
 /// Holds the signature of an Object *or* Struct:
+/// - Whether it's a struct or not
 /// - It's `name`
 /// - It's `parameters`
 /// - Any `members` it has as *`MemberSignature`s*
+/// - It's `parent` inherited from (only `Some` if an object)
 /// 
 /// Signatures allow models and their members to supply
-/// information to dependers
+/// information to dependers.\
+/// Still friggin annoying
 #[derive(Debug, Clone)]
 pub struct ObjectLikeSignature {
+    pub is_struct: bool,
     pub name: String,
     pub parameters: Vec<ParamSignature>,
-    pub members: Vec<MemberSignature>
+    pub members: Vec<MemberSignature>,
+    pub parent: Option<Spanned<String>>
 }
 
 impl ObjectLikeSignature {
     pub fn from_definition(definition: &ObjectLikeDefinition) -> Self {
+        let is_struct = definition.is_struct;
         let name = definition.name.node.clone();
+        let parent = definition.inherits.clone();
         // Convert to signatures
         let parameters = definition.parameters.iter().map(
             |p| ParamSignature {
@@ -305,27 +353,133 @@ impl ObjectLikeSignature {
             |mem| {
                 match mem {
                     ModelMember::Field(f_mem) => MemberSignature {
-                        name: f_mem.declaration.name.clone(),
-                        kind: MemberKind::Field,
+                        name: f_mem.declaration.name.node.clone(),
+                        kind: MemberKind::Field(f_mem.declaration.modifiers),
                         is_static: f_mem.attributes.is_static,
+                        is_override: f_mem.attributes.is_override,
                         // Our default public is in play here
-                        visibility: f_mem.attributes.visibility.unwrap_or(Visibility::Public)
+                        visibility: f_mem.attributes.visibility.unwrap_or(Visibility::Public),
+                        inherited_from: parent.clone().map(|p| p.node)
                     },
                     
                     ModelMember::Task(t_mem) => MemberSignature {
-                        name: t_mem.definition.name.clone(),
+                        name: t_mem.definition.name.node.clone(),
                         kind: MemberKind::Task,
                         is_static: t_mem.attributes.is_static,
-                        // Our default public is in play here
-                        visibility: t_mem.attributes.visibility.unwrap_or(Visibility::Public)
+                        is_override: t_mem.attributes.is_override,
+                        visibility: t_mem.attributes.visibility.unwrap_or(Visibility::Public),
+                        inherited_from: parent.clone().map(|p| p.node)
                     }
                 }
             }
         ).collect();
 
-        Self { name, parameters, members }
+        Self { is_struct, name, parameters, members, parent }
     }
 }
+
+/// Specific to `TaskCodeSpec`.\
+/// Initialiser kind is omitted here, as they are **not** permitted in Interfaces.\
+/// Having a different version for the bytecode is pretty annoying ngl.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TaskCodeKind {
+    Function, Coroutine, Event
+}
+
+impl TaskCodeKind {
+    pub fn from_task_kind(kind: &TaskKind) -> Self {
+        match kind {
+            TaskKind::Function => TaskCodeKind::Function,
+            TaskKind::Coroutine => TaskCodeKind::Coroutine,
+            TaskKind::Event => TaskCodeKind::Event,
+            TaskKind::Initialiser => panic!("And he capsizes the boat!!! TaskKind::Initialiser has no TaskCodeKind resembler")
+        }
+    }
+    
+    fn as_str(&self) -> &str {
+        match self {
+            TaskCodeKind::Function => "func",
+            TaskCodeKind::Coroutine => "coroutine",
+            TaskCodeKind::Event => "event"
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldCodeSpec {
+    pub identifier: String,
+    /// Note that this is converted into `max_bytecode::MaxType` during compilation
+    pub typing: Spanned<TypeRef>,
+    /// Where visibility is implicity public, static-ness still must be enforced
+    pub is_static: bool,
+    pub modifiers: bc::Modifiers
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskCodeSpec {
+    pub identifier: String,
+    pub task_type: TaskCodeKind,
+    pub is_static: bool,
+    /// Note: this is held as the AST `Parameter`, **not** [`max_bytecode::CodeParameter`]
+    pub params: Vec<Parameter>,
+    /// Note: this is converted into `max_bytecode::MaxType` during compilation if `Some`.\
+    /// Good one, Batman.
+    pub return_type: Option<Spanned<TypeRef>>
+}
+
+/// An interface structure is meant to be **read** from, not written and pushes into
+/// the stack for the VM to diagnose. As a result, interfaces are mainly *compile-time* checker.\
+/// Sorry, runtime. I was *running out of time* 😂😂😂😒
+#[derive(Debug, Clone)]
+pub struct InterfaceStructure {
+    pub identifier: String,
+    pub field_specs: Vec<FieldCodeSpec>,
+    pub task_specs: Vec<TaskCodeSpec>
+}
+
+impl InterfaceStructure {
+    pub fn from_definition(def: &InterfaceDefinition) -> Self {
+        let identifier = def.name.node.clone();
+
+        let (mut field_specs, mut task_specs) = (Vec::new(), Vec::new());
+
+        for memb in &def.members {
+            match memb {
+                InterfaceMember::Field(f) => {
+                    let identifier = f.name.node.clone();
+
+                    let spec = FieldCodeSpec {
+                        identifier,
+                        typing: f.type_ref.clone(),
+                        is_static: f.is_static,
+                        modifiers: convert_modifiers(&f.modifiers)
+                    };
+                    field_specs.push(spec);
+                }
+                InterfaceMember::Task(t) => {
+                    let identifier = t.name.node.clone();
+
+                    let spec = TaskCodeSpec {
+                        identifier,
+                        task_type: TaskCodeKind::from_task_kind(&t.task_type),
+                        params: t.params.clone(),
+                        is_static: t.is_static,
+                        return_type: t.return_type.clone()
+                    };
+                    task_specs.push(spec);
+                }
+            }
+        }
+
+        Self {
+            identifier,
+            field_specs,
+            task_specs,
+        }
+    }
+}
+
+/* #region JUMPS */
 
 /// The Jump Kind of a jump.
 /// Loop allows break or skip.
@@ -354,6 +508,8 @@ struct JumpContext {
     fall_through_jumps: Vec<usize>
 }
 
+/* #endregion */
+
 /// What an enum expression statically refers to.
 /// Holds a path to it's location, and it's kind/children,
 /// such as `ItemType` or `ItemType.Tool`
@@ -381,6 +537,8 @@ struct ModelContext {
     in_static_task: bool,
 }
 
+/* #endregion */
+
 pub struct CompileOutput {
     pub bytecode: Option<bc::Bytecode>,
     pub diagnostics: Vec<MaxDiagnostic>
@@ -388,7 +546,7 @@ pub struct CompileOutput {
 
 pub struct Compiler<'a> {
     /// Our CompileContext for the Compiler
-    ctx: &'a CompileContext,
+    compile_context: &'a CompileContext,
     module_name: &'a str,
     dependencies: &'a [String],
 
@@ -405,10 +563,14 @@ pub struct Compiler<'a> {
     objects: Arc<HashMap<String, bc::ObjectLikeStructure>>,
     local_objects: HashMap<String, ObjectLikeSignature>,
 
+    interfaces: Arc<HashMap<String, InterfaceStructure>>,
+
     model_context: Option<ModelContext>,
 
     coroutines: Arc<HashMap<String, bc::CoroutineInfo>>,
     enums: Arc<HashMap<String, bc::EnumStructure>>,
+    /// Every enum in this file (collected before compiling), as the parser produced them
+    local_enums: HashMap<String, Vec<EnumMember>>,
 
     /**
         All the jump contexts within the file.
@@ -417,8 +579,6 @@ pub struct Compiler<'a> {
     */
     jump_contexts: Vec<JumpContext>,
 
-    /// Every enum in this file (collected before compiling), as the parser produced them
-    local_enums: HashMap<String, Vec<EnumMember>>,
 
     /// (Name -> handlers) compiled so far, in definition order (used to build the dispatcher)
     events: HashMap<String, Vec<EventHandler>>,
@@ -433,9 +593,9 @@ pub struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    pub fn new(ctx: &'a CompileContext, module_name: &'a str, dependencies: &'a [String]) -> Self {
+    pub fn new(compile_context: &'a CompileContext, module_name: &'a str, dependencies: &'a [String]) -> Self {
         Compiler {
-            ctx,
+            compile_context,
             module_name,
             dependencies,
             ops: Vec::new(),
@@ -445,6 +605,7 @@ impl<'a> Compiler<'a> {
             local_monic_returns: HashMap::new(),
             objects: Arc::default(),
             local_objects: HashMap::new(),
+            interfaces: Arc::default(),
             model_context: None,
             coroutines: Arc::default(),
             enums: Arc::default(),
@@ -465,7 +626,7 @@ impl<'a> Compiler<'a> {
     */
     fn new_child(&self) -> Compiler<'a> {
         Compiler {
-            ctx: self.ctx,
+            compile_context: self.compile_context,
             module_name: self.module_name,
             dependencies: self.dependencies,
             ops: Vec::new(),
@@ -475,6 +636,7 @@ impl<'a> Compiler<'a> {
             local_monic_returns: self.local_monic_returns.clone(),
             objects: self.objects.clone(),
             local_objects: self.local_objects.clone(),
+            interfaces: self.interfaces.clone(),
             model_context: self.model_context.clone(),
             coroutines: self.coroutines.clone(),
             enums: self.enums.clone(),
@@ -491,9 +653,12 @@ impl<'a> Compiler<'a> {
     /// This is also where all local fields are filled
     pub fn compile(mut self, statements: &[Statement]) -> CompileOutput {
         let mut diagnostics: Vec<MaxDiagnostic> = Vec::new();
-        self.local_monic_returns = monic_returning_tasks(statements, self.dependencies, &self.ctx.symbols);
+        self.local_monic_returns = monic_returning_tasks(statements, self.dependencies, &self.compile_context.symbols);
 
-        // Pass 1: learn every top-level enum, so types and member chains can refer to enums defined later
+        // Since interfaces are only compile time contracts, we can keep them in an Arc for it's life
+        let interfaces= Arc::make_mut(&mut self.interfaces);
+
+        // Pass 1: learn every top-level symbol, so types and member chains can refer to them defined later
         for statement in statements {
             match &statement.kind {
                 StatementKind::Enum(r#enum) => { self.local_enums.insert(r#enum.identifier.clone(), r#enum.members.clone()); },
@@ -501,8 +666,8 @@ impl<'a> Compiler<'a> {
                 StatementKind::TaskDefinition(task) => {
                     match task.kind {
                          // Same with events, we want all the arity learned first
-                        TaskKind::Event => { *self.local_events.entry(task.name.clone()).or_insert(0) += task.parameters.len(); }
-                        TaskKind::Function => { self.local_tasks.entry(task.name.clone()).or_insert(Vec::new()).extend(signature_of_task(task)); }
+                        TaskKind::Event => { *self.local_events.entry(task.name.node.clone()).or_insert(0) += task.parameters.len(); }
+                        TaskKind::Function => { self.local_tasks.entry(task.name.node.clone()).or_insert(Vec::new()).extend(signature_of_task(task)); }
 
                         _ => {}
                     }
@@ -512,12 +677,21 @@ impl<'a> Compiler<'a> {
                     match model {
                         ModelDefinition::ObjectLike(object) =>
                             { self.local_objects.insert(object.name.node.clone(), ObjectLikeSignature::from_definition(object)); }
+                        
+                        ModelDefinition::Interface(interface) =>
+                            { interfaces.insert(interface.name.node.clone(), InterfaceStructure::from_definition(interface)); },
                     }
                 }
 
                 _ => {}
             }
         }
+
+        // Pass 1.5: Check for inheritance stability within models
+        // Hold up I don't think 1.5 is an integer
+        let diags = self.resolve_inheritance();
+        // These diags are simply pushed in
+        diagnostics.extend(diags);
 
         // Pass 2: emit all definitions first, so they exist before any code runs
         for statement in statements {
@@ -638,6 +812,14 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    fn compile_task_depth_block(&mut self, body: &[Statement], can_return: bool) -> Result<(), MaxDiagnostic> {
+        self.task_depth.push(can_return);
+        let result = self.compile_scoped_block(body);
+        self.task_depth.pop();
+        result?;
+        Ok(())
+    }
+
     /// Pushes a new `JumpContext` in, with the given `break_depth` and `skip_depth`.
     /// The `break_jumps` and `skip_jumps` are started as empty `Vec`
     fn push_jump_context(&mut self, kind: JumpKind) {
@@ -650,6 +832,8 @@ impl<'a> Compiler<'a> {
     fn pop_jump_context(&mut self) -> JumpContext {
         self.jump_contexts.pop().expect("push and pop are paired")
     }
+
+    /* #region COMPILING BREAKERS */
 
     /// Compiles a `break` by closing all scopes up to `break_depth` of the last `JumpContext` in `jump_contexts`
     fn compile_break(&mut self, span: Span) -> Result<(), MaxDiagnostic> {
@@ -737,18 +921,20 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    // ---------------------------- //
-    // ------- NAME CHECKS -------- //
-    // ---------------------------- //
+    /* #endregion */
+
+    /* #region IDENTIFIER HELPERS */
 
     fn is_variable_declared(&self, name: &str) -> bool {
         self.variable_scopes.iter().any(|scope| scope.contains_key(name))
     }
 
     /// Checks if a given expression holds a variable with the given kind. The kind must be
-    /// **one of the fields** in `VarInfo`. This uses `break_member_access` to find a variable
-    /// deeply rooted within an expression. Certain expressions like `foo()[0]` will evaluate
-    /// to false regardless, as no variable is included in the expression.
+    /// **one of the fields** in `VarInfo`.
+    /// 
+    /// This uses `break_member_access` to find a variable deeply rooted within an expression.
+    /// Certain expressions like `foo()[0]` will evaluate to false regardless,
+    /// as no variable is included in the expression.
     fn is_expression_of(&self, expression: &Expression, search_for: &str) -> bool {
         let found = Self::break_member_access(expression)
             .and_then(|name| self.variable_scopes.iter().rev().find_map(|scope| scope.get(name)));
@@ -762,6 +948,8 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /* #region MONIC HELPERS */
+
     /// Computes whether an expression directly carries monic *provenance* in the current scope.
     /// Property reads and transforming calls are treated as new values; direct reads,
     /// arithmetic, indexing, and summarized task returns retain provenance.
@@ -772,7 +960,7 @@ impl<'a> Compiler<'a> {
     /// let expression = Expression {
     ///     // Expression: monicValue + " is a monic value"
     /// }
-    /// // This is will be true, as monicValue + " is a monic value" is treateed as monomorphic.
+    /// // This is will be true, as monicValue + " is a monic value" is treated as monomorphic.
     /// // We do this because it is more favourable to do; monicValue += " is a monic value"
     /// assert!(expression_monic_origin(expression).always_monic);
     /// 
@@ -798,7 +986,7 @@ impl<'a> Compiler<'a> {
             &self.local_tasks,
             &self.local_monic_returns,
             self.dependencies,
-            &self.ctx.symbols,
+            &self.compile_context.symbols,
         )
     }
 
@@ -809,6 +997,20 @@ impl<'a> Compiler<'a> {
             return Err(error(argument.value.span, "monic-value-transfer", "A monic value cannot be transferred as a task argument"));
         }
         Ok(())
+    }
+
+    /* #endregion */
+
+    /// Finds the name-span of the most recent declaration made with the given name.
+    /// 
+    /// This finds the most recent declaration, ignoring shadowing declarations.
+    /// `None` if no declaration was found.
+    fn find_recent_declaration(&self, name: &str) -> Option<Span> {
+        let decl = self.variable_scopes.iter().find(
+            |scope| scope.contains_key(name)
+        ).and_then(|s| s.get(&name.to_string()).and_then(|info| Some(info.name_span)));
+
+        decl
     }
 
     /// Ensures the name given is not a duplicate name with `has_duplicate_naming`,
@@ -823,7 +1025,7 @@ impl<'a> Compiler<'a> {
             || self.coroutines.contains_key(name)
             || self.enums.contains_key(name)
             || self.objects.contains_key(name)
-            || self.ctx.natives.global_tasks.contains(name)
+            || self.compile_context.natives.global_tasks.contains(name)
         {
             return true;
         }
@@ -844,12 +1046,12 @@ impl<'a> Compiler<'a> {
             && (self.enums.contains_key(name)
                 || self.find_enum_members(name).is_some()
                 || self.resolve_object_like(name).is_some()
-                || self.ctx.symbols.contains_key(name))
+                || self.compile_context.symbols.contains_key(name))
     }
 
-    // ---------------------------- //
-    // ---------- TYPES ----------- //
-    // ---------------------------- //
+    /* #endregion */
+
+    /* #region CONVERSION */
 
     fn convert_type(&self, type_ref: &TypeRef, span: Span) -> Result<bc::MaxType, MaxDiagnostic> {
         Ok(match type_ref {
@@ -896,22 +1098,24 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn convert_parameters(&self, parameters: &[Parameter]) -> Result<Vec<bc::Parameter>, MaxDiagnostic> {
+    fn convert_parameters(&self, parameters: &[Parameter]) -> Result<Vec<bc::CodeParameter>, MaxDiagnostic> {
         parameters
             .iter()
             .map(|p| {
                 let typing = self.convert_optional_type(&p.type_ref)?;
 
                 let parameter_kind = match &p.kind {
-                    ParameterKind::Required => bc::ParamKind::Required(typing),
-                    ParameterKind::Optional => bc::ParamKind::Optional(typing),
-                    ParameterKind::Variadic => bc::ParamKind::Variadic(typing),
+                    ParameterKind::Required => bc::CodeParamKind::Required(typing),
+                    ParameterKind::Optional => bc::CodeParamKind::Optional(typing),
+                    ParameterKind::Variadic => bc::CodeParamKind::Variadic(typing),
                 };
 
-                Ok(bc::Parameter { name: p.name.node.clone(), parameter_kind })
+                Ok(bc::CodeParameter { name: p.name.node.clone(), parameter_kind })
             })
             .collect()
     }
+
+    /* #endregion */
 
     /// Decides which argument goes to which parameter. Does NOT emit any bytecode.
     ///
@@ -1035,7 +1239,7 @@ impl<'a> Compiler<'a> {
         }
 
         for dependency in self.dependencies {
-            if let Some(table) = self.ctx.symbols.get(dependency)
+            if let Some(table) = self.compile_context.symbols.get(dependency)
                 && let Some(SymbolInfo::Enum(members)) = table.contents.get(name)
             {
                 return Some(members.as_slice());
@@ -1067,7 +1271,7 @@ impl<'a> Compiler<'a> {
                 // Module-qualified enum: map.Direction
                 if let ExpressionKind::Variable(module) = &target.kind
                     && !self.is_variable_declared(module)
-                    && let Some(table) = self.ctx.symbols.get(module)
+                    && let Some(table) = self.compile_context.symbols.get(module)
                     && let Some(SymbolInfo::Enum(members)) = table.contents.get(member)
                 {
                     return Ok(Some(EnumNode {
@@ -1119,21 +1323,21 @@ impl<'a> Compiler<'a> {
 
         // 2. Static model accessing
         if let Some(object) = self.resolve_object_like_node(target) {
-            self.check_static_member(&object, member, MemberKind::Field, span)?;
+            self.check_static_member(&object, member, MemberKindTag::Field, span)?;
             return Ok(bc::MemberAccessType::StaticObject)
         }
 
         // 3. Module access (map.Direction)
         if let ExpressionKind::Variable(name) = &target.kind
             && !self.is_variable_declared(name)
-            && self.ctx.symbols.contains_key(name)
+            && self.compile_context.symbols.contains_key(name)
         {
             return Ok(bc::MemberAccessType::Module);
         }
 
         // A memory of our C# Compiler😭: a nested access whose first member is itself a module name
         if let ExpressionKind::MemberAccess { member: nested, .. } = &target.kind
-            && self.ctx.symbols.contains_key(nested)
+            && self.compile_context.symbols.contains_key(nested)
         {
             return Ok(bc::MemberAccessType::Module);
         }
@@ -1147,7 +1351,7 @@ impl<'a> Compiler<'a> {
             return Err(error(
                 definition.name_span, "duplicate-enum-name",
                 format!("Duplicate naming found when attempting to create enum '{}'", definition.identifier),
-            ));
+            ).self_fix(Fix::insert_before("Rename as 'Sub'", Span::default(), "Sub")));
         }
 
         // Nested enum definitions are not hoisted, so make sure they are known
@@ -1179,14 +1383,21 @@ impl<'a> Compiler<'a> {
                 return Err(error(
                     member.span, "duplicate-enum-member",
                     format!("Duplicate enum member found '{}' in '{enum_name}'", member.name),
-                ));
+                ).self_fix(Fix::insert_after("Rename as 'Other'", Span::default(), "Other")));
             }
 
             if let Some(reference) = &member.sub_enum_reference
-                && self.find_enum_members(reference).is_none()
             {
-                return Err(error(member.span, "missing-subenum-reference",
-                        format!("Sub enum '{reference}' was not found")));
+                // Reference to itself -> Infinite loop!
+                if reference == enum_name {
+                    return Err(error(member.span, "cyclical-subenum-reference",
+                        "Member cannot reference it's parent as a sub enum"));
+                }
+                let subenum_members = match self.find_enum_members(reference) {
+                    Some(mem) => mem,
+                    None => return Err(error(member.span, "missing-subenum-reference", format!("Sub enum '{reference}' was not found")))
+                };
+                self.find_cyclical_enum(enum_name, subenum_members)?;
             }
 
             let mut path = parent_path.to_vec();
@@ -1206,9 +1417,40 @@ impl<'a> Compiler<'a> {
         Ok(built)
     }
 
-    // ---------------------------- //
-    // -------- STATEMENTS -------- //
-    // ---------------------------- //
+    /// Attempts to find if the reference from a member of the `original_enum_name` holds
+    /// a member with a reference to it; leading to a cyclical loop.
+    /// 
+    /// ```max
+    /// enum Name members
+    ///     Obama,
+    ///     George $ SubName,
+    ///     Trump
+    /// conclude
+    /// 
+    /// enum SubName members
+    ///     Georginton,
+    ///     Georgey,
+    ///     Georgebella $ Name // <- Detected loop!
+    /// conclude
+    /// ```
+    fn find_cyclical_enum(&self, original_enum_name: &str, sub_ref_members: &[EnumMember]) -> Result<(), MaxDiagnostic> {
+        for member in sub_ref_members {
+            if let Some(sub_ref) = &member.sub_enum_reference {
+                if original_enum_name == sub_ref {
+                    return Err(error(member.span, "cyclical-subenum-reference", "Detected cyclical sub-enum referencing loop"));
+                }
+                // Also search the sub-ref's contents!
+                let subenum_members = match self.find_enum_members(sub_ref) {
+                    Some(mem) => mem,
+                    None => return Err(error(member.span, "missing-subenum-reference", format!("Sub enum '{sub_ref}' was not found")))
+                };
+                self.find_cyclical_enum(original_enum_name, subenum_members)?;
+            }
+        }
+        Ok(())
+    }
+
+    /* #region COMPILING STATEMENTS */
 
     fn compile_statement(&mut self, statement: &Statement) -> Result<(), MaxDiagnostic> {
         match &statement.kind {
@@ -1252,11 +1494,31 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_declaration(&mut self, declaration: &Declaration) -> Result<(), MaxDiagnostic> {
-        if self.task_depth.len() == 1 && self.has_duplicate_naming(&declaration.name) {
-            return Err(error(
-                declaration.name_span, "declaration-duplicate",
-                format!("A task or variable of the same name has already been defined: {}", declaration.name),
-            ));
+        // If task_depth > 1, that means we're means inside a task, so an object initialiser's own field declarations skip this
+        if self.task_depth.len() > 1
+            && let Some(member) = self.object_member(&declaration.name.node)
+            && member.kind.tag() == MemberKindTag::Field
+        {
+            let MemberKind::Field(modifiers) = member.kind
+            else { unreachable!("Reachable only when member is a field kind") };
+            // If it's open, why error?
+            if !modifiers.lifecycle.is_some_and(|life| life == Lifecycle::Open) {
+                return Err(error(declaration.name.span, "local-shadows-field",
+                    format!("'{}' is already a field of this object", declaration.name.node)));
+            }
+        }
+        else if self.task_depth.len() == 1 && self.has_duplicate_naming(&declaration.name.node) {
+            let found_first = self.find_recent_declaration(&declaration.name.node);
+            let mut error = error(
+                    declaration.name.span, "declaration-duplicate",
+                    format!("A task or variable of the same name has already been defined: {}", declaration.name.node),
+                )
+                .self_fix(Fix::insert_before("Prefix with underscore", Span::default(), "_").prefer())
+            ;
+            if let Some(name_span) = found_first {
+                error = error.with_fix(Fix::insert_before("Declare original as open", name_span, " open "))
+            }
+            return Err(error);
         }
 
         let lifecycle: &Option<Lifecycle> = &declaration.modifiers.lifecycle;
@@ -1271,7 +1533,7 @@ impl<'a> Compiler<'a> {
         self.variable_scopes
             .last_mut()
             .expect("the compiler always has a scope")
-            .insert(declaration.name.clone(), VarInfo { open, fixed, monic });
+            .insert(declaration.name.node.clone(), VarInfo { name_span: declaration.name.span, open, fixed, monic });
 
         if self.expression_monic_origin(&declaration.value).is_monic() {
             return Err(error(declaration.value.span, "monic-value-transfer", "A monic value cannot be transferred into a declaration"));
@@ -1286,7 +1548,7 @@ impl<'a> Compiler<'a> {
         };
 
         self.emit(bc::Op::Store(bc::StoreOperand {
-            name: declaration.name.clone(),
+            name: declaration.name.node.clone(),
             modifiers: convert_modifiers(&declaration.modifiers),
             max_type,
             resort_value,
@@ -1311,27 +1573,40 @@ impl<'a> Compiler<'a> {
             }
 
             ExpressionKind::MemberAccess { target, member } => {
-                // Member accessing `this`!
-                if matches!(target.kind, ExpressionKind::This) {
-                    // Playing checkers, haha
-                    self.check_this(target.span)?;
-                    self.check_this_member(member, MemberKind::Field, target.span)?;
-                    
-                    self.compile_expression(&assignment.value)?;
-                    self.emit(bc::Op::Update(bc::UpdateOperand {
-                        name: member.clone(),
-                        operation
-                    }));
-                } else {
-                    // Otherwise compile member access
-                    // Parser guarantees that only member accessing names are being accessed, not tasks or indexes
-                    self.compile_member_access(target, member, assignment.target.span)?;
-                    
-                    self.compile_expression(&assignment.value)?;
-                    self.emit(bc::Op::Update(bc::UpdateOperand {
-                        name: member.clone(),
-                        operation
-                    }));
+                match &target.kind {
+                    ExpressionKind::This => {
+                        // Playing checkers, haha
+                        self.check_this(target.span)?;
+                        self.check_this_member(member, MemberKindTag::Field, assignment.target.span)?;
+                        
+                        self.compile_expression(&assignment.value)?;
+                        self.emit(bc::Op::Update(bc::UpdateOperand {
+                            name: member.clone(),
+                            operation
+                        }));
+                    }
+                    ExpressionKind::Super => {
+                        self.check_super(target.span)?;
+                        self.check_super_member(member, MemberKindTag::Field, assignment.target.span)?;
+                        
+                        self.compile_expression(&assignment.value)?;
+                        self.emit(bc::Op::Update(bc::UpdateOperand {
+                            name: member.clone(),
+                            operation
+                        }));
+                    }
+
+                    _ => {
+                        // Otherwise compile member access
+                        // Parser guarantees that only member accessing names are being accessed, not tasks or indexes
+                        self.compile_member_access(target, member, assignment.target.span)?;
+                        
+                        self.compile_expression(&assignment.value)?;
+                        self.emit(bc::Op::Update(bc::UpdateOperand {
+                            name: member.clone(),
+                            operation
+                        }));
+                    }
                 }
             }
 
@@ -1351,6 +1626,8 @@ impl<'a> Compiler<'a> {
         }
         Ok(())
     }
+
+    /* #region COMPILING COMMON STATEMENTS */
 
     fn compile_if(&mut self, statement: &IfStatement) -> Result<(), MaxDiagnostic> {
         // Jumps from the end of each branch to the end of the whole statement
@@ -1418,7 +1695,7 @@ impl<'a> Compiler<'a> {
 
     fn compile_for(&mut self, statement: &ForStatement) -> Result<(), MaxDiagnostic> {
         // This will be a very linear set of instructions...
-        let name = &statement.declaration.name;
+        let name = &statement.declaration.name.node;
 
         // The loop variable lives in a scope of its own
         self.emit(bc::Op::EnterScope);
@@ -1429,7 +1706,7 @@ impl<'a> Compiler<'a> {
 
         self.compile_declaration(&statement.declaration)?;
 
-        let step_slot = self.ctx.alloc_slot();
+        let step_slot = self.compile_context.alloc_slot();
         self.compile_expression(&statement.step)?;
         self.emit(bc::Op::TemporaryStore(step_slot));
 
@@ -1508,7 +1785,7 @@ impl<'a> Compiler<'a> {
 
     fn compile_foreach(&mut self, statement: &ForeachStatement) -> Result<(), MaxDiagnostic> {
         // Evaluate the collection once and keep it in a temporary slot
-        let collection_slot = self.ctx.alloc_slot();
+        let collection_slot = self.compile_context.alloc_slot();
         self.compile_expression(&statement.iterable)?;
         self.emit(bc::Op::TemporaryStore(collection_slot));
 
@@ -1529,7 +1806,7 @@ impl<'a> Compiler<'a> {
         }
 
         // One slot tracks the position, even with several variables
-        let index_slot = self.ctx.alloc_slot();
+        let index_slot = self.compile_context.alloc_slot();
         self.emit_constant(bc::ConstValue::Integer(0));
         self.emit(bc::Op::TemporaryStore(index_slot));
 
@@ -1559,6 +1836,8 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /* #region COMPILING MATCH */
+
     fn compile_match(&mut self, statement: &MatchStatement) -> Result<(), MaxDiagnostic> {
         /*
             Our match design is similar to C#:
@@ -1569,7 +1848,7 @@ impl<'a> Compiler<'a> {
              - If no match is made and an 'else' exists, go through that instead
         */
 
-        let slot = self.ctx.alloc_slot();
+        let slot = self.compile_context.alloc_slot();
         self.compile_expression(&statement.condition)?;
         // Also track the variable name if possible!
         let subject_variable = match &statement.condition.kind {
@@ -1668,7 +1947,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_case_patterns(&mut self, slot: u64, condition: &Pattern) -> Result<(), MaxDiagnostic> {
-        use max_bytecode::MatchKind;
+        use bc::MatchKind;
         match condition {
             Pattern::Value(val) => {
                 self.emit(bc::Op::TemporaryLoad(slot));
@@ -1690,11 +1969,19 @@ impl<'a> Compiler<'a> {
             Pattern::Type { r#type, .. } => {
                 let max_type = self.convert_type(&r#type.node, r#type.span)?;
                 self.emit(bc::Op::TemporaryLoad(slot));
-                self.emit(bc::Op::Match(MatchKind::TypeWithSlot(max_type, slot)));
+                self.emit(bc::Op::Match(MatchKind::Type(max_type, slot)));
             }
         }
         Ok(())
     }
+
+    /* #endregion */
+
+    /* #endregion */
+
+    /* #region COMPILING TASKS */
+
+    /* #region COMPILING RETURNERS */
 
     fn compile_return(&mut self, value: Option<&Expression>, span: Span) -> Result<(), MaxDiagnostic> {
         if self.task_depth.len() == 1 {
@@ -1723,6 +2010,8 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /* #endregion */
+
     fn compile_emit(&mut self, call: &Expression) -> Result<(), MaxDiagnostic> {
         let ExpressionKind::Callable { callee, arguments } = &call.kind else {
             return Err(error(call.span, "emit-without-event", "'emit' must be followed by an event call, e.g. emit name(payload)"));
@@ -1745,7 +2034,7 @@ impl<'a> Compiler<'a> {
                 if !self.dependencies.contains(module) {
                     return Err(error(callee.span, "missing-module-event", format!("Module '{module}' must be imported with 'using' to emit its events")));
                 }
-                match self.ctx.symbols.get(module).and_then(|t| t.contents.get(member)) {
+                match self.compile_context.symbols.get(module).and_then(|t| t.contents.get(member)) {
                     Some(SymbolInfo::Event { parameters }) => (Some(module.clone()), member, parameters.len()),
 
                     _ => return Err(error(callee.span, "missing-module-event", format!("Module '{module}' has no event '{member}'"))),
@@ -1782,10 +2071,6 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    // ---------------------------- //
-    // ---------- TASKS ----------- //
-    // ---------------------------- //
-
     fn emit_event_dispatcher(&mut self, event: &str, handlers: &[EventHandler]) {
         let total: usize = handlers.iter().map(|h| h.parameter_count).sum();
         let skip_body = self.emit_jump(bc::Op::Jump);
@@ -1797,9 +2082,9 @@ impl<'a> Compiler<'a> {
             entry_point,
             parameters: (0..total)
                 // Params are ALWAYS Optional in an Event!
-                .map(|i| bc::Parameter {
+                .map(|i| bc::CodeParameter {
                     name: format!("#{i}"),
-                    parameter_kind: max_bytecode::ParamKind::Optional(None)
+                    parameter_kind: bc::CodeParamKind::Optional(None)
                 })
                 .collect(),
             return_type: None,
@@ -1833,21 +2118,21 @@ impl<'a> Compiler<'a> {
         if is_event {
             // Only top level
             if self.task_depth.len() != 1 {
-                return Err(error(task.name_span, "non-top-level-event", "Events can only be defined at the top level of a file"));
+                return Err(error(task.full_span, "non-top-level-event", "Events can only be defined at the top level of a file"));
             }
             // No return types are wanted
             if task.return_type.is_some() {
-                return Err(error(task.name_span, "event-return-type", "Events cannot return a value, so they cannot declare a return type"));
+                return Err(error(task.full_span, "event-return-type", "Events cannot return a value, so they cannot declare a return type"));
             }
             // Not an event name
-            if self.non_event_name(&task.name) {
-                return Err(error(task.name_span, "duplicate-task-name", format!("A task, variable or enum of the same name has already been defined: {}", task.name)));
+            if self.non_event_name(&task.name.node) {
+                return Err(error(task.name.span, "duplicate-task-name", format!("A task, variable or enum of the same name has already been defined: {}", task.name.node)));
             }
 
             // Check for variadic params in an event, which are NOT allowed!
             if let Some(variadic) = task.parameters.iter().find(|p| p.kind == ParameterKind::Variadic) {
                 return Err(error(
-                    task.name_span,
+                    task.full_span,
                     "event-variadic-payload",
                     format!(
                         "Event handlers cannot have variadic parameters ('{}...'). \
@@ -1857,22 +2142,22 @@ impl<'a> Compiler<'a> {
                 ));
             }
         }
-        else if self.has_duplicate_naming(&task.name) {
+        else if self.has_duplicate_naming(&task.name.node) {
             return Err(error(
-                task.name_span,
+                task.name.span,
                 "duplicate-task-name",
-                format!("A task or variable of the same name has already been defined: {}", task.name),
+                format!("A task or variable of the same name has already been defined: {}", task.name.node),
             ));
         }
 
         // A function keeps its own name. A handler gets `name#index`
         let task_key = if is_event {
-            let handlers = self.events.entry(task.name.clone()).or_default();
-            let key = format!("{}#{}", task.name, handlers.len());
+            let handlers = self.events.entry(task.name.node.clone()).or_default();
+            let key = format!("{}#{}", task.name.node, handlers.len());
             handlers.push(EventHandler { task_name: key.clone(), parameter_count: task.parameters.len() });
             key
         } else {
-            task.name.clone()
+            task.name.node.clone()
         };
 
         let return_type = self.convert_optional_type(&task.return_type)?;
@@ -1908,10 +2193,10 @@ impl<'a> Compiler<'a> {
                 }
 
                 if task.is_native {
-                    let key = format!("{}.{}", self.module_name, task.name);
+                    let key = format!("{}.{}", self.module_name, task.name.node);
                     // Native task -> Must be in module tasks!
-                    if !self.ctx.natives.module_tasks.contains(&key) {
-                        return Err(error(task.name_span, "missing-native-task", format!("No native task '{key}' is registered")));
+                    if !self.compile_context.natives.module_tasks.contains(&key) {
+                        return Err(error(task.full_span, "missing-native-task", format!("No native task '{key}' is registered")));
                     }
                 }
 
@@ -1919,7 +2204,7 @@ impl<'a> Compiler<'a> {
                 let result = if task.is_native {
                     self.emit(bc::Op::CallNativeForward(bc::TaskCallOperand {
                         target: Some(self.module_name.to_string()),
-                        name: task.name.clone(),
+                        name: task.name.node.clone(),
                         argument_count: 0, // This is decided at runtime
                         has_instance_receiver: false,
                         is_property_accessor: false,
@@ -1943,7 +2228,7 @@ impl<'a> Compiler<'a> {
             TaskKind::Coroutine => {
                 let info = bc::CoroutineInfo { entry_point, return_type };
                 let mut_coroutines = Arc::make_mut(&mut self.coroutines);
-                mut_coroutines.insert(task.name.clone(), info.clone());
+                mut_coroutines.insert(task.name.node.clone(), info.clone());
 
                 self.task_depth.push(true);
                 let result = self.compile_statements(&task.body);
@@ -1963,12 +2248,17 @@ impl<'a> Compiler<'a> {
                 // A coroutine is also a variable holding an instance, so `.run()` and friends work on it
                 self.emit(bc::Op::CreateCoroutine(info));
                 self.emit(bc::Op::Store(bc::StoreOperand {
-                    name: task.name.clone(),
+                    name: task.name.node.clone(),
                     modifiers: bc::Modifiers::default(),
                     max_type: Some(bc::MaxType::CoroutineType),
                     resort_value: None,
                 }));
             }
+
+            TaskKind::Initialiser =>return Err(error(
+                task.full_span, "initialiser-outside-object",
+                "Can only call an intialiser task within an object or struct model")
+            )
         }
 
         // Reenter the old jump contexts, so a task definition doesn't just jump through its self to break out a loop it is in
@@ -1976,9 +2266,9 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    /*
-        COMPILING CALLING
-    */
+    /* #endregion */
+    
+    /* #region COMPILING CALLING */
 
     /// Determines whether to compile an object construction, or a task/method
     /// invocation based on the `callee` given, using `resolve_object_node` to check.
@@ -2020,7 +2310,7 @@ impl<'a> Compiler<'a> {
     fn object_module(&self, name: &str) -> Option<String> {
         if self.local_objects.contains_key(name) { return None; }
         self.dependencies.iter().find(|d| matches!(
-            self.ctx.symbols.get(*d).and_then(|t| t.contents.get(name)),
+            self.compile_context.symbols.get(*d).and_then(|t| t.contents.get(name)),
             Some(SymbolInfo::ObjectLike(_))
         )).cloned()
     }
@@ -2032,7 +2322,7 @@ impl<'a> Compiler<'a> {
             && !self.is_variable_declared(name)
         {
             if let Some(member) = self.object_member(name) {
-                if member.kind == MemberKind::Task && member.is_static {
+                if member.kind.tag() == MemberKindTag::Task && member.is_static {
                     let target = Expression::new(ExpressionKind::Variable(context.name.clone()), callee.span);
                     let rewritten = Expression::new(
                         ExpressionKind::MemberAccess { target: Box::new(target), member: name.clone() }, callee.span);
@@ -2040,9 +2330,10 @@ impl<'a> Compiler<'a> {
                 }
 
                 // If not static, then why this-shaped?
-                if member.kind == MemberKind::Task {
+                if member.kind.tag() == MemberKindTag::Task {
                     return Err(error(callee.span, "instance-task-needs-this",
-                        format!("Call instance tasks through 'this': this.{name}(..)")));
+                        format!("Call instance tasks through 'this': this.{name}()")
+                    ).self_fix(Fix::insert_before("Access with 'this'", Span::default(), "this.")));
                 }
             }
         }
@@ -2058,7 +2349,7 @@ impl<'a> Compiler<'a> {
                     // Imported module task: other.helper(x)
                     // IF not shadowed and the module exists!
                     if !shadowed
-                        && let Some(table) = self.ctx.symbols.get(target_name)
+                        && let Some(table) = self.compile_context.symbols.get(target_name)
                         && table.contents.contains_key(member)
                     {
                         // Get our signature and count here
@@ -2088,15 +2379,23 @@ impl<'a> Compiler<'a> {
             // Otherwise, attempt to find if the target is an object!
             if let Some(object) = self.resolve_object_like_node(target) {
                 // Of course, this must be a task member!
-                self.check_static_member(&object, member, MemberKind::Task, callee.span)?;
+                self.check_static_member(&object, member, MemberKindTag::Task, callee.span)?;
             }
 
-            if matches!(target.kind, ExpressionKind::This) {
-                self.check_this(target.span)?;
-                self.check_this_member(member, MemberKind::Task, callee.span)?;
+            match &target.kind {
+                ExpressionKind::This => {
+                    self.check_this(target.span)?;
+                    self.check_this_member(member, MemberKindTag::Task, callee.span)?;
+                }
+                ExpressionKind::Super => {
+                    self.check_super(target.span)?;
+                    self.check_super_member(member, MemberKindTag::Task, callee.span)?;
+                }
+
+                _ => {}
             }
 
-            if is_fixed && self.ctx.natives.transmutation_tasks.contains(member) {
+            if is_fixed && self.compile_context.natives.transmutation_tasks.contains(member) {
                 return Err(error(target.span, "fixed-variable-mutation", "Cannot call a transmutational task through a fixed variable"));
             }
 
@@ -2204,7 +2503,7 @@ impl<'a> Compiler<'a> {
         if let Some(sig) = self.local_tasks.get(name) { return Some(sig.clone()); }
         
         for dependency in self.dependencies {
-            if let Some(SymbolInfo::Task(sig)) = self.ctx.symbols.get(dependency).and_then(|t| t.contents.get(name)) {
+            if let Some(SymbolInfo::Task(sig)) = self.compile_context.symbols.get(dependency).and_then(|t| t.contents.get(name)) {
                 return Some(sig.clone());
             }
         }
@@ -2345,7 +2644,7 @@ impl<'a> Compiler<'a> {
 
         // A task from a `using` module
         for dependency in self.dependencies {
-            if let Some(table) = self.ctx.symbols.get(dependency)
+            if let Some(table) = self.compile_context.symbols.get(dependency)
                 && table.contents.contains_key(name)
             {
                 return Ok(operand(Some(dependency.clone())));
@@ -2356,9 +2655,9 @@ impl<'a> Compiler<'a> {
         Ok(operand(None))
     }
 
-    // ---------------------------- //
-    // ---- MODEL DEFINITIONS ----- //
-    // ---------------------------- //
+    /* #endregion */
+
+    /* #region MODEL DEFINITIONS */
 
     /// Resolve if an object/struct (local or in dependencies) has the given name,
     /// returning it's `ObjectSignature` if so
@@ -2368,7 +2667,7 @@ impl<'a> Compiler<'a> {
         }        
 
         for dependency in self.dependencies {
-            if let Some(table) = self.ctx.symbols.get(dependency)
+            if let Some(table) = self.compile_context.symbols.get(dependency)
                 && let Some(SymbolInfo::ObjectLike(object)) = table.contents.get(name)
             {
                 return Some(object.clone());
@@ -2379,7 +2678,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// This resolves an object-like signature from the given `Expression`. This is
-    /// not to be confused with `resolve_object`, which this function calls upon
+    /// not to be confused with `resolve_object_like()`, which this function calls upon
     /// in certain arms.
     /// 
     /// The Expression is matched with:
@@ -2396,7 +2695,7 @@ impl<'a> Compiler<'a> {
                 // So we rely on if the target only is an object
                 if let ExpressionKind::Variable(module) = &target.kind
                     && !self.is_variable_declared(module)
-                    && let Some(table) = self.ctx.symbols.get(module)
+                    && let Some(table) = self.compile_context.symbols.get(module)
                     && let Some(SymbolInfo::ObjectLike(object)) = table.contents.get(member)
                 {
                     return Some(object.clone());
@@ -2413,17 +2712,32 @@ impl<'a> Compiler<'a> {
     /// used to force the member to one `MemberKind` (returning a diagnostic otherwise).
     /// 
     /// Know this should only be called on objects, as structs have no static members
-    fn check_static_member(&self, object: &ObjectLikeSignature, member: &str, kind: MemberKind, span: Span) -> Result<(), MaxDiagnostic>
+    fn check_static_member(&self, object: &ObjectLikeSignature, member: &str, kind: MemberKindTag, span: Span) -> Result<(), MaxDiagnostic>
     {
         let Some(found) = object.members.iter().find(|m| m.name == member) else {
             return Err(error(span, "unknown-object-member",
                 format!("'{member}' is not a member of '{}'", object.name)));
         };
-        if found.kind != kind {
-            return Err(error(span, "wrong-member-kind",
-                format!("'{member}' is a {} member, not a {}",
-                    if found.kind == MemberKind::Field { "field" } else { "task" },
-                    if kind == MemberKind::Field { "field" } else { "task" })));
+        if found.kind.tag() != kind {
+            // Info for what the message should output, and what the fixes should be
+            // `needed_kind`/`unwanted_kind` = names
+            // `needs_field_member` => false = push task fix; true = push field fix
+            let (needed_kind, unwanted_kind, needs_field_member) =
+            if found.kind.tag() == MemberKindTag::Field {
+                ("field", "task", true)
+            } else {
+                ("task", "field", false)
+            };
+
+            let formatted = format!("'{member}' is a {} member, not a {}", needed_kind, unwanted_kind);
+            let mut error = error(span, "wrong-member-kind", formatted);
+            if needs_field_member {
+                error = error.self_fix(Fix::replace("Access as field", span,&format!("{}.{}", object.name, member)));
+            } else {
+                error = error.self_fix(Fix::insert_after("Access as task", Span::default(), "()"));
+            }
+            
+            return Err(error);
         }
         if !found.is_static {
             return Err(error(span, "instance-member-via-object",
@@ -2439,7 +2753,9 @@ impl<'a> Compiler<'a> {
     /// This function only first matches the `ModelDefinition` kind to call the appropriate compiler method
     fn compile_model_definition(&mut self, model: &ModelDefinition) -> Result<(), MaxDiagnostic> {
         match model {
-            ModelDefinition::ObjectLike(object) => self.compile_object_definition(object)
+            ModelDefinition::ObjectLike(object) => self.compile_object_definition(object),
+            // Ignore interfaces. They have no purpose at runtime
+            ModelDefinition::Interface(_) => Ok(()),
         }
     }
         
@@ -2455,8 +2771,9 @@ impl<'a> Compiler<'a> {
     /// Works on compiling the inner-fields and methods of an object. This calls
     /// upon other methods specific to models too, such as `compile_function_body`
     fn compile_object_inner(&mut self, object: &ObjectLikeDefinition) -> Result<(), MaxDiagnostic> {
+        let name_error_span = object.name.span;
         if self.has_duplicate_naming(&object.name.node) {
-            return Err(error(object.name.span, "duplicate-object",
+            return Err(error(name_error_span, "duplicate-object",
                 format!("Object name has already been taken elsewhere: '{}'", object.name.node)));
         }
 
@@ -2466,40 +2783,29 @@ impl<'a> Compiler<'a> {
                 "Object construction parameters cannot be variadic"));
         }
 
+        // Must be mutable to *sign* the contract members
+        let mut contracts: Vec<InterfaceStructure> = object.implements.iter().map(
+            |interf| self.find_interface_structure(interf)
+        )
+        // Ok so like... It's cool right?
+        .collect::<Result<Vec<InterfaceStructure>, MaxDiagnostic>>()?;
+
         // One namespace for fields and tasks. We compare names, not whole members
-        let mut seen: HashSet<&str> = HashSet::new();
         let mut fields: Vec<&FieldMember> = Vec::new();
         let mut tasks: Vec<&TaskMember> = Vec::new();
-        for member in &object.members {
-            match member {
-                ModelMember::Field(f) => {
-                    // Yuk Yuk
-                    if !seen.insert(f.declaration.name.as_str()) {
-                        return Err(f.declaration.name_span.error("duplicate-object-member",
-                            format!("Another object member of the same name is taken: '{}'", f.declaration.name)));
-                    }
-                    fields.push(f);
-                }
-                ModelMember::Task(t) => {
-                    if !seen.insert(t.definition.name.as_str()) {
-                        return Err(t.definition.name_span.error("duplicate-object-member",
-                            format!("Another object member of the same name is taken: '{}'", t.definition.name)));
-                    }
-                    // Functions only, *for now*.
-                    if t.definition.kind != TaskKind::Function || t.definition.is_native {
-                        return Err(t.definition.name_span.error("unsupported-task-member",
-                            format!("Task member '{}' is not supported yet", t.definition.name)));
-                    }
-                    tasks.push(t);
-                }
-            }
-        }
+        match self.drain_members_into(&mut fields, &mut tasks, &object.members, &mut contracts, name_error_span) {
+            Ok(()) => {},
+            // Simply extend. Let the compiler continue on
+            Err(diags) => { self.diagnostics.extend(diags); }
+        };
 
-        // Instance fields mean ALL fields, including statics
-        let instance_fields: HashSet<String> = fields.iter().map(|f| f.declaration.name.clone()).collect();
+        let signature = self.local_objects[&object.name.node].clone();
+        // Instance fields means fields existing on an object *instance*
+        let instance_fields: HashSet<String> = signature.members.iter()
+            .filter(|m| matches!(m.kind, MemberKind::Field(_))).map(|m| m.name.clone()).collect();
         // Filter out the statics
-        let static_fields: HashSet<String> = fields.iter()
-            .filter(|f| f.attributes.is_static).map(|f| f.declaration.name.clone()).collect();
+        let static_fields: HashSet<String> = signature.members.iter()
+            .filter(|m| matches!(m.kind, MemberKind::Field(_)) && m.is_static).map(|m| m.name.clone()).collect();
 
         self.model_context = Some(ModelContext {
             name: object.name.node.clone(),
@@ -2515,13 +2821,67 @@ impl<'a> Compiler<'a> {
         // Scope for the construction params
         self.enter_compiler_scope();
         for parameter in &object.parameters {
+            if self.object_member(&parameter.name.node).is_some() {
+                // Complex way to replace the first letter 'a' to 'pA'
+                let first_letter_upper = parameter.name.node.chars().collect::<Vec<char>>().first().unwrap().to_uppercase();
+                let n_span = &parameter.name.span;
+                let replace_at = Span::new(n_span.start_line, n_span.start_column, n_span.start_line, n_span.start_column + 1);
+                // Also ensures inherited members are checked, each with their own error
+                self.diagnostics.push(error(parameter.name.span, "parameter-name-conflict",
+                    format!("Parameter name '{}' conflicts with an existing member of this object", parameter.name.node))
+                    .with_fix(Fix::replace("Parameter name", replace_at, &format!("p{first_letter_upper}")))
+                );
+            }
             self.variable_scopes.last_mut().expect("the compiler always has a scope")
                 .insert(parameter.name.node.clone(), VarInfo::default());
         }
         self.enter_compiler_scope();
 
+        // Finds the first one, so the other ones (errors) are ignored
+        let initialiser_member = tasks.iter().find(|t| t.definition.kind == TaskKind::Initialiser);
+        let initialiser = initialiser_member.map(|t| &t.definition.body[..]).unwrap_or(&[]);
+        let super_index = initialiser.iter().position(is_super_initialiser_call);
+        let super_statement: Option<&Statement>;
+        if let Some(index) = super_index {
+            // Aka not the first statement/expression
+            if index > 0 {
+                return Err(initialiser[index].span.error("late-super-construction", "The Super constructor must be the first expression in an initialiser."));
+            } else {
+                super_statement = Some(&initialiser[index])
+            }
+        } else { super_statement = None; }
+        let (super_call, after_super): (Option<&Statement>, &[Statement]) =
+        match super_statement {
+            Some(call) => (Some(call), initialiser.get(1..).unwrap_or(&[])),
+            None => (None, initialiser),
+        };
+
+        // Note: even if there is no initialiser task, the implicit compiling is still called
+        match (&object.inherits, super_call) {
+            (Some(par), Some(call)) => self.compile_super_construct(par, call)?,
+            (Some(par), None) => self.compile_implicit_super(par, &object.parameters)?,
+            (None, Some(call)) =>
+                return Err(call.span.error("super-without-parent", "'super(...)' needs an inheritee for this object")),
+            (None, None) => {}
+        }
+
+        let previous_instance_context = self.model_context.as_mut().map(|context| {
+            let was_instance = context.in_instance_task;
+            context.in_instance_task = true;
+            was_instance
+        });
+
+        if !after_super.is_empty() {
+            // Initialisers can not return!
+            self.compile_task_depth_block(after_super, false)?;
+        }
+
+        if let (Some(context), Some(was_instance)) = (&mut self.model_context, previous_instance_context) {
+            context.in_instance_task = was_instance;
+        }
+
         // Compile all fields now
-        let mut field_infos: Vec<FieldInfo> = Vec::new();
+        let mut field_infos: Vec<bc::FieldInfo> = Vec::new();
         for field in &fields {
             field_infos.push(self.from_field_member(field)?);
             // Static fields live in the definition (static_value), not in each instance
@@ -2529,16 +2889,22 @@ impl<'a> Compiler<'a> {
                 self.compile_declaration(&field.declaration)?;
             }
         }
+        // Error *now* when the object is indebt to the interface mafia
+        
         self.emit(bc::Op::FinishConstruct);
         self.exit_compiler_scope();
         self.exit_compiler_scope();
 
         // ---- Methods ---- \\
-        let mut method_infos: Vec<MethodInfo> = Vec::new();
+        let mut method_infos: Vec<bc::MethodInfo> = Vec::new();
         for task in &tasks {
+            // These are skipped at first
+            if task.definition.kind == TaskKind::Initialiser {
+                continue;
+            }
             let is_static = task.attributes.is_static;
-            // is_static is true, and by default so is in_instance!
-            if let Some(context) = self.model_context.as_mut() { context.in_static_task = is_static; context.in_instance_task = true }
+            // is_static is true, and is_instance is reverse
+            if let Some(context) = self.model_context.as_mut() { context.in_static_task = is_static; context.in_instance_task = !is_static }
 
             // Instance methods see every field, static methods only the static ones
             self.enter_compiler_scope();
@@ -2548,7 +2914,7 @@ impl<'a> Compiler<'a> {
                     .insert(name.clone(), VarInfo::default());
             }
 
-            // nothing emitted before this: no skip jump, no EnterScope.
+            // Nothing emitted before this: no skip jump, no EnterScope.
             // Therefore it is correct to start here
             let entry_point = self.ops.len() as u64;
             method_infos.push(self.from_task_member(task, entry_point)?);
@@ -2563,6 +2929,10 @@ impl<'a> Compiler<'a> {
         let new_object = bc::ObjectLikeStructure {
             is_struct: object.is_struct,
             module_name: self.module_name.to_string(),
+            parent: object.inherits.as_ref().map(|par| bc::ParentReference {
+                module: self.object_module(&par.node),
+                name: par.node.clone()
+            }),
             identifier: object.name.node.clone(),
             initialiser_entry,
             parameters,
@@ -2579,11 +2949,297 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    /// Emits the Parameters + body + Return. The object owns the skip jump and the entry point,
-    /// and nothing is registered in `self.tasks` (As this is for an object, not the global tasks).
+    /// Pushes the given `members` into a vector of fields or tasks, matching based on `ModelMember`.
+    /// 
+    /// The `contracts` list must be given to validate fields and tasks. Each field and task that matches the contract will be *signed*,
+    /// and any *unsigned* members will be reported as an error **post-task** (I hope I do...). The contract will match the member based
+    /// on it's name, and thus assign rules to the member as par the contract (must be *same* static-ness, *always* public).
+    /// 
+    /// Note: This function returns a `Vec<Diagnostic>` when erring. Thus, extend the diagnostics with these diagnostics rather than attempting
+    /// propagation. Please.
+    fn drain_members_into<'b>(&self, fields: &mut Vec<&'b FieldMember>, tasks: &mut Vec<&'b TaskMember>, members: &'b Vec<ModelMember>, contracts: &mut Vec<InterfaceStructure>, contract_error_span: Span) -> Result<(), Vec<MaxDiagnostic>> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut initialiser_seen: &Span = &Span::default();
+        let mut diags: Vec<MaxDiagnostic> = Vec::new();
+        for member in members {
+            match member {
+                ModelMember::Field(f) => {
+                    let name = &f.declaration.name;
+                    // Yuk Yuk
+                    if !seen.insert(name.node.as_str()) {
+                        diags.push(name.span.error("duplicate-object-member",
+                            format!("Another object member of the same name is taken: '{}'", name.node)));
+                    }
+
+                    // `ctct` is meant to be *c*on*t*ra*ct*, haha
+                    let needed_contract: Vec<usize> = contracts.iter().enumerate().filter_map(
+                        |(index, contract)| contract.field_specs.iter().any(
+                            |spec| spec.identifier == name.node
+                        ).then_some(index)
+                    ).collect();
+
+                    if needed_contract.len() > 1 {
+                        let interface_names = needed_contract.iter().map(|&i| contracts[i].identifier.clone()).collect::<Vec<String>>().join(", ");
+                        diags.push(error(f.declaration.name.span, "field-specifier-name-clash",
+                            format!("The field name '{}' clashes between these implemented interfaces: {}", f.declaration.name.node, interface_names)));
+                        // Return now; Leaving the diags to build up will cause noisiness and incorrect information
+                        return Err(diags);
+                    }
+                    
+                    if let Some(&contract_index) = needed_contract.first() {
+                        let Some(found) = contracts[contract_index].field_specs.iter().position(|s| s.identifier == name.node)
+                        else { unreachable!("What? How???") };
+
+                        // Now alllll the checks in the world plopped into this fn!
+                        self.enforce_field_contract(f, &contracts[contract_index].field_specs[found], &mut diags);
+                        contracts[contract_index].field_specs.remove(found);
+                    }
+
+                    fields.push(f);
+                }
+                ModelMember::Task(t) => {
+                    let name = &t.definition.name;
+
+                    if t.definition.kind == TaskKind::Initialiser {
+                        if !initialiser_seen.is_default() {
+                            let error = error(t.definition.full_span, "initialiser-overload", "Object cannot have two initialiser tasks")
+                                .self_fix(Fix::replace("Remove initialiser", Span::default(), ""))
+                                .self_fix(Fix::cut_and_move(
+                                    "Cut and Move body to first initialiser",
+                                    t.definition.full_span,
+                                    *initialiser_seen
+                                )
+                            .prefer());
+
+                            diags.push(error);
+                        }
+                        initialiser_seen = &t.definition.full_span;
+                    } else if !seen.insert(name.node.as_str()) {
+                        diags.push(t.definition.full_span.error("duplicate-object-member",
+                            format!("Another object member of the same name is taken: '{}'", name.node)));
+                    }
+                    if !matches!(t.definition.kind, TaskKind::Function | TaskKind::Initialiser) || t.definition.is_native {
+                        diags.push(t.definition.full_span.error("unsupported-task-member",
+                            format!("Task member '{}' is not supported yet", name.node)));
+                    }
+
+                    let needed_contract: Vec<usize> = contracts.iter().enumerate().filter_map(
+                        |(index, contract)| contract.task_specs.iter().any(
+                            |spec| spec.identifier == name.node
+                        ).then_some(index)
+                    ).collect();
+
+                    if needed_contract.len() > 1 {
+                        let interface_names = needed_contract.iter().map(|&i| contracts[i].identifier.clone()).collect::<Vec<String>>().join(", ");
+                        diags.push(error(t.definition.name.span, "task-specifier-name-clash",
+                            format!("The task name '{}' clashes between these implemented interfaces: {}", t.definition.name.node, interface_names)));
+                        // Return now; Leaving the diags to build up will cause noisiness and incorrect information
+                        return Err(diags);
+                    }
+
+                    // Same sthing sbut sfor stasks sinstead
+                    if let Some(&contract_index) = needed_contract.first() {
+                        let Some(found) = contracts[contract_index].task_specs.iter().position(|s| s.identifier == name.node)
+                        else { unreachable!("What? How???") };
+
+                        // Now alllll the checks in the world plopped into this fn!
+                        self.enforce_task_contract(t, &contracts[contract_index].task_specs[found], &mut diags);
+                        contracts[contract_index].task_specs.remove(found);
+                    }
+
+                    tasks.push(t);
+                }
+            }
+        }
+
+        let mut missing: Vec<MaxDiagnostic> = Vec::new();
+        for contract in contracts {
+            let (fields, tasks) = (&contract.field_specs, &contract.task_specs);
+            for field in fields {
+                let diag = error(contract_error_span, "missing-contract-field-specifier",
+                    format!("Missing interface field member '{}'", field.identifier));
+                missing.push(diag);
+            }
+            for task in tasks {
+                let diag = error(contract_error_span, "missing-contract-task-specifier",
+                    format!("Missing interface task member '{}'", task.identifier));
+                missing.push(diag);
+            }
+        }
+        diags.extend(missing);
+
+        if !diags.is_empty() {
+            Err(diags)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Enforces a `FieldCodeSpec`'s rules unto the `FieldMember`.\
+    /// This pushes new `MaxDiagnostic`s into the given `diags` vector.
+    fn enforce_field_contract(&self, field: &FieldMember, spec: &FieldCodeSpec, diags: &mut Vec<MaxDiagnostic>) {
+        if spec.is_static != field.attributes.is_static {
+            diags.push(error(field.declaration.full_span, "invalid-field-contract-spec",
+                format!(
+                    "This field is {}, but it's specifier obliges {}",
+                    if field.attributes.is_static { "static" } else { "not static" },
+                    if spec.is_static { "staticness" } else { "no staticness" }
+                )
+            ));
+        }
+
+        if let Some(field_ty_ref) = &field.declaration.type_ref {
+            // Only until now is the spec's typing validated!
+            let spec_type = match self.convert_type(&spec.typing.node, spec.typing.span) {
+                Ok(mty) => mty,
+                // Return, otherwise incorrect data would be given
+                Err(diag) => { diags.push(diag); return; }
+            };
+            let field_type: bc::MaxType = match self.convert_type(&field_ty_ref.node, field_ty_ref.span) {
+                Ok(mty) => mty,
+                Err(diag) => { diags.push(diag); return; }
+            };
+
+            if field_type != spec_type {
+                diags.push(error(field_ty_ref.span, "invalid-field-contract-spec",
+                    format!("This field's type '{}' does not match specifier type '{}'",
+                        field_ty_ref.node.to_max_name(), spec.typing.node.to_max_name())
+                ));
+            }
+        } else {
+            diags.push(error(field.declaration.full_span, "invalid-field-contract-spec",
+                format!("Field '{}' must follow specifier type", field.declaration.name.node)));
+        }
+
+        if field.attributes.visibility.is_some_and(|v| v != Visibility::Public) {
+            diags.push(error(field.declaration.full_span, "field-spec-not-public",
+                "A field for signing a contract's specifier can only be public"));
+        }
+
+        let field_modifiers = convert_modifiers(&field.declaration.modifiers);
+        if field_modifiers != spec.modifiers {
+            let (extras, missing) = field_modifiers.contrasting(&spec.modifiers);
+            // Suuuuper clean!!! Cleaner than my...                                              kitchen for sure
+            let clauses = [
+                (!extras.is_empty()).then(|| format!("cannot have {extras}")),
+                (!missing.is_empty()).then(|| format!("needs {missing}")),
+            ].into_iter().flatten().collect::<Vec<_>>().join(", but ");
+
+            diags.push(error(field.declaration.full_span, "invalid-field-contract-spec",
+                format!("This field {clauses}")
+            ));
+        }
+
+        // The end!
+    }
+
+    /// See `enforce_field_contract()` for more info.
+    fn enforce_task_contract(&self, task: &TaskMember, spec: &TaskCodeSpec, diags: &mut Vec<MaxDiagnostic>) {
+        // ALLLL over again!
+        if spec.is_static != task.attributes.is_static {
+            diags.push(error(task.definition.full_span, "invalid-task-contract-spec",
+                format!(
+                    "This task is {}, but it's specifier obliges {}",
+                    if task.attributes.is_static { "static" } else { "not static" },
+                    if spec.is_static { "staticness" } else { "no staticness" }
+                )
+            ));
+        }
+
+        if TaskCodeKind::from_task_kind(&task.definition.kind) != spec.task_type {
+            diags.push(error(task.definition.full_span, "invalid-task-contract-spec",
+                format!("Task is a {}, but it's specifier obliges {}", task.definition.kind, spec.task_type.as_str())));
+        }
+
+        if let Some(spec_r_type) = &spec.return_type
+        {
+            let spec_type = match self.convert_type(&spec_r_type.node, spec_r_type.span) {
+                Ok(mty) => mty,
+                Err(diag) => { diags.push(diag); return; }
+            };
+
+            // No return type is also an error too
+            // Unlike before, this one actually has to return, otherwise incorrect data will be given
+            let Some(r_ty_ref) = &task.definition.return_type else {
+                diags.push(error(task.definition.full_span, "invalid-task-contract-spec",
+                    format!("Task requires to return '{}'", spec_type)));
+                return;
+            };
+            
+            let task_r_type = match self.convert_type(&r_ty_ref.node, r_ty_ref.span) {
+                Ok(mty) => mty,
+                Err(diag) => { diags.push(diag); return; }
+            };
+
+            if task_r_type != spec_type {
+                diags.push(error(r_ty_ref.span, "invalid-task-contract-spec",
+                    format!("This task's return type '{}' does not match specifier return type '{}'",
+                        r_ty_ref.node.to_max_name(), spec_r_type.node.to_max_name())
+                ));
+            }
+        }
+
+        if task.attributes.visibility.is_some_and(|v| v != Visibility::Public) {
+            diags.push(error(task.definition.full_span, "task-spec-not-public",
+                "A task for signing a contract's specifier can only be public"));
+        }
+
+        let task_plen = task.definition.parameters.len();
+        let spec_plen = spec.params.len();
+        if task_plen != spec_plen {
+            // Let the kid solve this issue first
+            diags.push(error(task.definition.full_span, "invalid-task-contract-spec",
+                format!("Task has {} parameters contract specifier expects {} parameters", task_plen, spec_plen)));
+            return;
+        }
+
+        for (spec_param, task_param) in spec.params.iter().zip(&task.definition.parameters) {
+            if task_param.name.node != spec_param.name.node {
+                diags.push(error(task_param.name.span, "not-matching-param-names",
+                    format!("Task param '{}' should be named like it's specifier; '{}'", task_param.name.node, spec_param.name.node)));
+            }
+            if task_param.kind != spec_param.kind {
+                diags.push(error(task_param.name.span, "not-matching-param-kinds",
+                    format!("Task param is {}, but the contract specifier expects {}", task_param.kind.as_str(), spec_param.kind.as_str())));
+            }
+            if let Some(spec_r_type) = &spec_param.type_ref {
+                // Just copy and paste of code from before...
+                let spec_type = match self.convert_type(&spec_r_type.node, spec_r_type.span) {
+                    Ok(mty) => mty,
+                    Err(diag) => { diags.push(diag); return; }
+                };
+
+                let Some(r_ty_ref) = &task_param.type_ref else {
+                    diags.push(error(task_param.name.span, "invalid-task-param-spec",
+                        format!("Task param '{}' must be type '{}'", task_param.name.node, spec_type)));
+                    return;
+                };
+                
+                let task_r_type = match self.convert_type(&r_ty_ref.node, r_ty_ref.span) {
+                    Ok(mty) => mty,
+                    Err(diag) => { diags.push(diag); return; }
+                };
+
+                if task_r_type != spec_type {
+                    diags.push(error(r_ty_ref.span, "not-matching-param-types",
+                        format!("This param's type '{}' does not match specifier type '{}'",
+                            task_r_type, spec_type)
+                    ));
+                }
+            } 
+        }
+    }
+
+    /// Emits the parameters, body, and return for an object method.
     fn compile_function_body(&mut self, task: &TaskDefinition) -> Result<(), MaxDiagnostic> {
         self.enter_compiler_scope();
         for parameter in &task.parameters {
+            // First check if a parameter name shadows one of the object fields
+            if let Some(member) = self.object_member(&parameter.name.node) && member.kind.tag() == MemberKindTag::Field {
+                return Err(error(parameter.name.span, "parameter-shadows-field",
+                    format!("Parameter '{}' has the same name as a field of this object", parameter.name.node)));
+            }
+            
             self.variable_scopes.last_mut().expect("the compiler always has a scope")
                 .insert(parameter.name.node.clone(), VarInfo::default());
         }
@@ -2599,17 +3255,19 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /* #region MEMBER CONVERSIONS */
+
     /// Converts a `FieldMember` into a `FieldInfo`. All values are sourced from the `FieldMember`
     /// itself, with help of the Compiler's methods.
     /// 
     /// The `max_bytecode::Visibility::Protected` is **not** supported yet
-    fn from_field_member(&self, member: &FieldMember) -> Result<FieldInfo, MaxDiagnostic> {
+    fn from_field_member(&self, member: &FieldMember) -> Result<bc::FieldInfo, MaxDiagnostic> {
         let visibility = convert_visibility_to_bytecode(&member.attributes.visibility);
 
-        let modifiers: max_bytecode::Modifiers = convert_modifiers(&member.declaration.modifiers);
+        let modifiers: bc::Modifiers = convert_modifiers(&member.declaration.modifiers);
         let max_type = self.convert_optional_type(&member.declaration.type_ref)?;
 
-        Ok(FieldInfo {
+        Ok(bc::FieldInfo {
             name: member.to_name(),
             visibility,
             is_static: member.attributes.is_static,
@@ -2624,20 +3282,20 @@ impl<'a> Compiler<'a> {
     /// for the task member.
     /// 
     /// Only the `max_bytecode::MemberTask::Function` is supported currently
-    fn from_task_member(&self, task: &TaskMember, entry_point: u64) -> Result<MethodInfo, MaxDiagnostic> {
+    fn from_task_member(&self, task: &TaskMember, entry_point: u64) -> Result<bc::MethodInfo, MaxDiagnostic> {
         let visibility = convert_visibility_to_bytecode(&task.attributes.visibility);
 
-        let member_task: max_bytecode::MemberTask = match &task.definition.kind {
-            TaskKind::Function => max_bytecode::MemberTask::Function(max_bytecode::TaskInfo {
+        let member_task: bc::MemberTask = match &task.definition.kind {
+            TaskKind::Function => bc::MemberTask::Function(bc::TaskInfo {
                 entry_point,
                 parameters: self.convert_parameters(&task.definition.parameters)?,
                 return_type: self.convert_optional_type(&task.definition.return_type)?
             }),
 
-            _ => return Err(task.definition.name_span.error("unsupported-task-member", format!("Task member '{}' is not supported yet", task.definition.kind)))
+            _ => return Err(task.definition.full_span.error("unsupported-task-member", format!("Task member '{}' is not supported yet", task.definition.kind)))
         };
 
-        Ok(MethodInfo {
+        Ok(bc::MethodInfo {
             name: task.to_name(),
             visibility,
             is_static: task.attributes.is_static,
@@ -2645,9 +3303,94 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    // ---------------------------- //
-    // -------- EXPRESSIONS ------- //
-    // ---------------------------- //
+    /* #endregion */
+
+    /* #region SUPER CONSTRUCTION */
+
+    /// Compiles a super contruction (`super(...)`) from the given call, with the known parent. The parent's
+    /// signature is found, and used call an `Op::SuperConstruct` with the arguments within the call trailing.
+    fn compile_super_construct(&mut self, parent: &Spanned<String>, call: &Statement) -> Result<(), MaxDiagnostic> {
+        let StatementKind::Expression(Expression { kind: ExpressionKind::Callable { arguments, .. }, span }) = &call.kind
+        else { unreachable!("split_off only returns a super call") };
+
+        let signature = self.find_object_signature(&parent.node).cloned()
+            .ok_or_else(|| error(parent.span, "unknown-inheritable", format!("No object named '{}'", parent.node)))?;
+        self.reject_monic_arguments(arguments)?;
+        // The PARENT's own parameters bind the arguments: named and optional arguments work for free
+        let count = self.compile_call_arguments(&signature.name, Some(signature.parameters.clone()), arguments, *span, false)?;
+
+        self.emit(bc::Op::SuperConstruct(bc::ConstructOperand {
+            module: self.object_module(&parent.node), object: parent.node.clone(), argument_count: count }));
+        // Very important: we merge the fields together, so parent fields are mixed with the child fields
+        self.emit(bc::Op::MergeSuperFields);
+        Ok(())
+    }
+
+    /// Compiles an implicit super construction, where the parent node is found, and the child's arguments are passed in.
+    /// 
+    /// Only arguments from the child that match the name of the parent's construction parameter are filled in. This errors
+    /// if not all parameters were able to be filled in.
+    fn compile_implicit_super(&mut self, parent: &Spanned<String>, child_params: &[Parameter]) -> Result<(), MaxDiagnostic> {
+        let signature = self.find_object_signature(&parent.node).cloned()
+            .ok_or_else(|| error(parent.span, "unknown-inheritable", format!("No object named '{}'", parent.node)))?;
+
+        let mut child_args: Vec<Argument> = Vec::new();
+        for parent_param in &signature.parameters {
+            if let Some(child_param) = child_params.iter().find(|p| p.name.node == parent_param.name) {
+                child_args.push(Argument {
+                    name: Some(child_param.name.clone()),
+                    value: Expression::new(
+                        ExpressionKind::Variable(child_param.name.node.clone()),
+                        child_param.name.span,
+                    ),
+                });
+            }
+        }
+
+        let count = self.compile_call_arguments(
+            &parent.node,
+            Some(signature.parameters.clone()),
+            &child_args,
+            parent.span,
+            false,
+        )?;
+        self.emit(bc::Op::SuperConstruct(bc::ConstructOperand {
+            module: self.object_module(&parent.node), object: parent.node.clone(), argument_count: count }));
+        self.emit(bc::Op::MergeSuperFields);
+        Ok(())
+    }
+
+    /* #endregion */
+
+    /* #region INTERFACE HELPERS */
+
+    /// *Acquires* an `InterfaceStructure` from the given `name`, whether in this module or in any
+    /// dependencies.
+    /// 
+    /// Why require an `&Spanned<String>`? Why to error, my good sir, if no structure was *obtained*!
+    fn find_interface_structure(&self, name: &Spanned<String>) -> Result<InterfaceStructure, MaxDiagnostic> {
+        let found = self.interfaces.iter().find(|i| i.0 == &name.node);
+        if let Some(found) = found {
+            return Ok(found.1.clone());
+        }
+        // else give up. jk
+        for dependency in self.dependencies {
+            if let Some(symbols) = self.compile_context.symbols.get(dependency)
+                && let Some(interf) = symbols.contents.get(&name.node)
+            {
+                match interf {
+                    SymbolInfo::Interface(structure) => return Ok(structure.clone()),
+                    _ => continue
+                }
+            }
+        }
+
+        Err(name.span.error("missing-interface", format!("Could not find interface by the name '{}'", name.node)))
+    }
+
+    /* #endregion */
+
+    /* #region EXPRESSIONS */
 
     fn compile_expression(&mut self, expression: &Expression) -> Result<(), MaxDiagnostic> {
         match &expression.kind {
@@ -2727,6 +3470,11 @@ impl<'a> Compiler<'a> {
                 // When in an instance task, 'this' is binded to the current object instance
                 self.emit(bc::Op::Load("this".to_string()));
             },
+            ExpressionKind::Super => {
+                self.check_super(expression.span)?;
+                // Same here!
+                self.emit(bc::Op::Load("super".to_string()));
+            }
 
             ExpressionKind::Lambda(lambda) => self.compile_lambda(lambda, expression.span)?,
         }
@@ -2736,18 +3484,29 @@ impl<'a> Compiler<'a> {
     fn compile_member_access(&mut self, target: &Expression, member: &str, span: Span) -> Result<(), MaxDiagnostic> {
         let access_type = self.resolve_member_access_type(target, member, span)?;
 
-        if matches!(target.kind, ExpressionKind::This) {
-            self.check_this(span)?;
-            // `this` members specifically
-            self.check_this_member(member,MemberKind::Field, span)?;
-            self.emit(bc::Op::Load(member.to_string()));
-            return Ok(());
+        match &target.kind {
+            ExpressionKind::This => {
+                self.check_this(span)?;
+                // `this` members specifically
+                self.check_this_member(member,MemberKindTag::Field, span)?;
+                self.emit(bc::Op::Load(member.to_string()));
+                return Ok(());
+            }
+            ExpressionKind::Super => {
+                self.check_super(span)?;
+                // `this` members specifically
+                self.check_super_member(member,MemberKindTag::Field, span)?;
+                self.emit(bc::Op::Load(member.to_string()));
+                return Ok(());
+            }
+            
+            _ => {}
         }
 
         if let ExpressionKind::Variable(name) = &target.kind
             && !self.is_variable_declared(name)
-            && self.ctx.symbols.contains_key(name)   // a `using` is required for an import
-            && self.ctx.natives.module_properties.contains(&format!("{name}.{member}")) // And it's a property
+            && self.compile_context.symbols.contains_key(name)   // a `using` is required for an import
+            && self.compile_context.natives.module_properties.contains(&format!("{name}.{member}")) // And it's a property
         {
             self.emit(bc::Op::CallNative(bc::TaskCallOperand {
                 target: Some(name.clone()),
@@ -2780,9 +3539,11 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /* #region LAMBDAS */
+
     fn compile_lambda(&mut self, lambda: &Lambda, span: Span) -> Result<(), MaxDiagnostic> {
         // Claim the ID first, so an outer lambda is numbered before the lambdas inside it
-        let id = self.ctx.alloc_lambda_id();
+        let id = self.compile_context.alloc_lambda_id();
 
         // The body is compiled by a separate compiler, so it gets its own instruction list
         let mut child = self.new_child();
@@ -2811,11 +3572,11 @@ impl<'a> Compiler<'a> {
         }
 
         let captured = self.collect_captures(&child.ops, &lambda.parameters);
-        let as_other_params: Vec<max_bytecode::Parameter> = lambda.parameters.iter().map(
-            |param| max_bytecode::Parameter {
+        let as_other_params: Vec<bc::CodeParameter> = lambda.parameters.iter().map(
+            |param| bc::CodeParameter {
                 name: param.name.node.clone(),
                 // ALWAYS Required!
-                parameter_kind: max_bytecode::ParamKind::Required(
+                parameter_kind: bc::CodeParamKind::Required(
                     // Convert the TypeRef
                     self.convert_optional_type(&param.type_ref).unwrap_or(None)
                 )
@@ -2873,6 +3634,12 @@ impl<'a> Compiler<'a> {
         captured
     }
 
+    /* #endregion */
+
+    /* #endregion */
+
+    /* #region THIS & SUPER */
+
     /// Checks for if a 'this' expression is valid. This is connected to the
     /// Compiler's `model_context`. No model context or if the context is not
     /// inside an instance task (`!in_instance_task`) means 'this' is invalid.
@@ -2887,16 +3654,31 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Closely identical to `check_this()`, but for `super`
+    fn check_super(&self, span: Span) -> Result<ModelContext, MaxDiagnostic> {
+        match &self.model_context {
+            None => Err(error(span, "super-outside-object", "'super' can only be used inside an object's instance tasks")),
+            
+            Some(c) if self.find_object_signature(&c.name).is_some_and(|obj| obj.is_struct)
+                => Err(error(span, "super-in-struct", "Cannot use 'super' in a struct; Structs never inherit")),
+
+            Some(c) if !c.in_instance_task => Err(error(span, "super-in-static-context",
+                "'super' cannot be used inside static tasks or object initialisers")),
+            
+            Some(c) => Ok(c.clone()),
+        }
+    }
+
     /// Function that runs a series of checks that return an error diagnostic if
     /// any fail. This function errors in the following situations:
     /// 
     /// - `this` outside objects
     /// - `this` accessing unknown member
     /// - Using `this` to access a static member
-    /// - The member accessed does match the `MemberKind` passed in
+    /// - The member accessed does not match the `MemberKind` passed in
     /// 
     /// `this.member` is fully checkable: the object is the one being compiled
-    fn check_this_member(&self, member: &str, kind: MemberKind, span: Span) -> Result<(), MaxDiagnostic> {
+    fn check_this_member(&self, member: &str, kind: MemberKindTag, span: Span) -> Result<(), MaxDiagnostic> {
         // Cannot use 'this' outside an object
         let Some(object) = self.model_context.as_ref().and_then(|c| self.local_objects.get(&c.name)) else {
             return Err(error(span, "this-outside-object", "'this' can only be used inside an object"));
@@ -2907,21 +3689,172 @@ impl<'a> Compiler<'a> {
         };
         // Static but tried to be accessed with 'this'
         if found.is_static {
+            let formatted = format!("{}.{member}", object.name);
             return Err(error(span, "static-member-via-this",
-                format!("'{member}' is static; access it as '{}.{member}'", object.name)));
+                format!("'{member}' is static; access it as '{}'", formatted)
+            ).self_fix(Fix::replace("Access statically", Span::default(), &formatted)));
         }
         // Not matching the wanted member kind
-        if found.kind != kind {
+        if found.kind.tag() != kind {
             return Err(error(span, "wrong-member-kind", format!("'{member}' is not a {}",
-                if kind == MemberKind::Field { "field" } else { "task" })));
+                if kind == MemberKindTag::Field { "field" } else { "task" })));
         }
         Ok(())
     }
+
+    /// Closely identical to `check_this_member()`, but for `super`.
+    /// 
+    /// Note that this first looks up the current model context object,
+    /// **then** looks up the parent members from the object's parent name.
+    /// Therefore, no parent found = *error*
+    fn check_super_member(&self, member: &str, kind: MemberKindTag, span: Span) -> Result<(), MaxDiagnostic> {
+        let Some(this_object) = self.model_context.as_ref().and_then(
+            // Get the current object
+            |c| self.local_objects.get(&c.name))
+        else {
+            return Err(error(span, "super-outside-object", "'super' can only be used inside an object"));
+        };
+        // Now get the parent
+        let Some(super_object) = (match &this_object.parent {
+            Some(par) => self.find_object_signature(&par.node),
+            None => None
+        }) else {
+            return Err(error(span, "super-point-nothing", "'super' can only be used in an object inheritee"));
+        };
+
+        let Some(found) = super_object.members.iter().find(|m| m.name == member) else {
+            return Err(error(span, "unknown-object-member", format!("'{member}' is not a member of '{}'", super_object.name)));
+        };
+        if found.is_static {
+            let formatted = format!("{}.{member}", super_object.name);
+            return Err(error(span, "static-member-via-super",
+                format!("'{member}' is static; access it as '{}'", formatted)
+            ).self_fix(Fix::replace("Access statically", Span::default(), &formatted)));
+        }
+        if found.kind.tag() != kind {
+            return Err(error(span, "wrong-member-kind", format!("'{member}' is not a {}",
+                if kind == MemberKindTag::Field { "field" } else { "task" })));
+        }
+        Ok(())
+    }
+
+    /* #region INHERITANCE */
+
+    /// Resolves any diagnostics for object inheritance; returning them as a vector.
+    fn resolve_inheritance(&mut self) -> Vec<MaxDiagnostic> {
+        let mut out = Vec::new();
+        // When false = on the current path, true = done
+        let mut state: HashMap<String, bool> = HashMap::new();
+        // ONLY THE OBJECTS! STRUCTS HAVE NO INHERITANCE!
+        let mut names: Vec<String> = self.local_objects.iter().filter(|(_, obj)| !obj.is_struct)
+            .collect::<HashMap<_, _>>().keys().cloned().cloned().collect();
+        // Deterministic diagnostics by sorting the names
+        names.sort();
+        for name in names {
+            self.resolve_object_inheritance(&name, &mut state, &mut Vec::new(), &mut out);
+        }
+        out
+    }
+
+    /// Solves inheritance within the object.\
+    /// Note that it is *expected* for the name to only point to an object, not a struct.
+    fn resolve_object_inheritance(&mut self, name: &str, state: &mut HashMap<String, bool>, path: &mut Vec<String>, out: &mut Vec<MaxDiagnostic>) {
+        // Check for early return
+        if state.contains_key(name) { return; }
+        // Push in this name, noting it as unfinished, and on the path
+        state.insert(name.to_owned(), false);
+        path.push(name.to_owned());
+
+        if let Some(parent) = self.local_objects[name].parent.clone() {
+            // Cycle loop. A parent can not inherit it's child!
+            if path.contains(&parent.node) {
+                // Chain em together with a ' -> ' seperator!
+                let cycle = path.iter().chain([&parent.node]).cloned().collect::<Vec<String>>().join(" -> ");
+                out.push(error(parent.span, "inheritance-cycle", format!("Inheritance cycle: {cycle}")));
+            } else {
+                // A local parent is resolved first, so its signature is already flattened
+                if self.local_objects.contains_key(&parent.node) {
+                    self.resolve_object_inheritance(&parent.node, state, path, out);
+                }
+                // Otherwise try and find in other modules too
+                let some_sig = self.find_object_signature(&parent.node).cloned();
+                match some_sig {
+                    Some(sig) => if let Err(d) = self.inherit_from(name, &sig, parent.span) { out.push(d); },
+                    None => out.push(error(parent.span, "unknown-inheritable",
+                        format!("No object named '{}' can be inherited from", parent.node))),
+                }
+            }
+        }
+        path.pop();
+        state.insert(name.to_owned(), true);
+    }
+
+    /// Searches for an object signature across this module and it's dependencies
+    fn find_object_signature(&self, search: &String) -> Option<&ObjectLikeSignature> {
+        let found = self.local_objects.get(search);
+        found.or_else(|| {
+            for dependency in self.dependencies {
+                if let Some(dependent) = self.compile_context.symbols.get(dependency) {
+                    if let Some(try_sig) = dependent.contents.get(search) {
+                        let SymbolInfo::ObjectLike(signature) = try_sig else {
+                            return None;
+                        };
+                        
+                        return Some(signature);
+                    }
+                }
+            }
+            None
+        });
+        found
+    }
+
+    /// Integrates a parent object into the child, including members.
+    /// 
+    /// A child with the same name as a parent member must have `override` enabled to be valid,
+    /// and must also hold the same `static` value as it's parent (*Visibility* can be changed however).
+    /// Parameters are **not** inherited from the parent; The parent is initialised by the child's own parameters.
+    /// 
+    /// The parent members are inserted into the child's member list, where the overriden members are filtered out,
+    /// and the members left are inputted in. The child's members then become it's parents members (*first*) followed
+    /// by it's own.
+    fn inherit_from(&mut self, child: &str, parent: &ObjectLikeSignature, span: Span) -> Result<(), MaxDiagnostic> {
+        let own = &self.local_objects[child];
+        for memb in &own.members {
+            if let Some(inherited) = parent.members.iter().find(|p| p.name == memb.name) {
+                // Those with `override` can override. Oh yeah, but they *must* be the same static-ness
+                if !memb.is_override {
+                    return Err(error(span, "invalid-override",
+                        format!("'{}' is inherited from '{}' and can't be redeclared. Attribute `override` to allow this", memb.name, parent.name)));
+                }
+                if memb.is_static != inherited.is_static {
+                    return Err(error(span, "invalid-static-override",
+                        format!("'{}' is inherited as {}. An override must follow it's inheritee's staticness",
+                                        memb.name, if inherited.is_static { "static" } else { "non-static" })));
+                }
+            }
+        }
+        // Mutable, so it's directly modified
+        let own = self.local_objects.get_mut(child).unwrap();
+        let mut members: Vec<MemberSignature> = parent.members.iter()
+            // Overridden ones stay the child's
+            .filter(|parent_m| !own.members.iter().any(|own_m| own_m.name == parent_m.name))
+            .map(|m| MemberSignature { inherited_from: m.inherited_from.clone().or_else(|| Some(parent.name.clone())), ..m.clone() })
+            .collect();
+        // Add the childs (note: parent members come first as a result)
+        members.extend(own.members.drain(..));
+        own.members = members;
+        Ok(())
+    }
+
+    /* #endregion */
+
+    /* #endregion */
+
+    /* #endregion */
 }
 
-// ---------------------------- //
-// ----- FREE HELPER FUNCS ---- //
-// ---------------------------- //
+/* #region FREE HELPERS */
 
 pub fn convert_modifiers(modifiers: &ModifierSet) -> bc::Modifiers {
     bc::Modifiers {
@@ -2932,16 +3865,16 @@ pub fn convert_modifiers(modifiers: &ModifierSet) -> bc::Modifiers {
 }
 
 /// Converts the given `ast::Visibility` into `max_bytecode::Visibility`
-fn convert_visibility_to_bytecode(visibility: &Option<Visibility>) -> max_bytecode::Visibility {
+fn convert_visibility_to_bytecode(visibility: &Option<Visibility>) -> bc::CodeVisibility {
     match visibility {
         Some(visible) => match visible {
-            Visibility::Public => max_bytecode::Visibility::Public,
-            Visibility::Private => max_bytecode::Visibility::Private,
+            Visibility::Public => bc::CodeVisibility::Public,
+            Visibility::Private => bc::CodeVisibility::Private,
             Visibility::Protected => unreachable!("This should not be reached")
         }
 
         // Our default!
-        None => max_bytecode::Visibility::Public
+        None => bc::CodeVisibility::Public
     }
 }
 
@@ -3064,6 +3997,8 @@ fn signature_of_task(task: &TaskDefinition) -> Vec<ParamSignature> {
     task.parameters.iter().map(|p| ParamSignature { name: p.name.node.clone(), kind: p.kind.clone() }).collect()
 }
 
+/* #region FREE MONIC HELPERS */
+
 /// Infers return provenance for each function, iterating until forwarding calls stabilize.
 ///
 /// The result is conservative across branches: if any return path can yield monic data,
@@ -3087,7 +4022,7 @@ fn monic_returning_tasks(
 
     // Collect signatures
     let local_signatures: HashMap<String, Vec<ParamSignature>> = tasks.iter()
-        .map(|task| (task.name.clone(), signature_of_task(task)))
+        .map(|task| (task.name.node.clone(), signature_of_task(task)))
         .collect();
     let mut summaries = HashMap::new();
 
@@ -3104,7 +4039,7 @@ fn monic_returning_tasks(
             }
 
             for monic in monics.iter() {
-                origins.insert(monic.name.clone(), MonicOrigin {
+                origins.insert(monic.name.node.clone(), MonicOrigin {
                     always_monic: true,
                     forwarded_parameters: Default::default()
                 });
@@ -3119,7 +4054,7 @@ fn monic_returning_tasks(
                 always_monic: returned.always_monic,
                 forwarded_parameters: returned.forwarded_parameters,
             };
-            summaries.entry(task.name.clone()).or_insert_with(MonicReturnSummary::default).merge(summary);
+            summaries.entry(task.name.node.clone()).or_insert_with(MonicReturnSummary::default).merge(summary);
         }
         if summaries == previous {
             break;
@@ -3318,9 +4253,9 @@ fn monic_return_origin_in_statements(
             */
             StatementKind::Declaration(declaration) => {
                 if declaration.modifiers.lifecycle == Some(Lifecycle::Monic) {
-                    variables.insert(declaration.name.clone(), MonicOrigin { always_monic: true, forwarded_parameters: HashSet::new() });
+                    variables.insert(declaration.name.node.clone(), MonicOrigin { always_monic: true, forwarded_parameters: HashSet::new() });
                 } else {
-                    variables.insert(declaration.name.clone(), MonicOrigin::default());
+                    variables.insert(declaration.name.node.clone(), MonicOrigin::default());
                 }
             }
             StatementKind::Return(Some(expression)) => returned.merge(monic_origin_in_expression(
@@ -3346,7 +4281,7 @@ fn monic_return_origin_in_statements(
                 let mut nested = variables.clone();
                 // Who knows! Maybe we'll allow monic variables in for loops...
                 if loop_statement.declaration.modifiers.lifecycle == Some(Lifecycle::Monic) {
-                    nested.insert(loop_statement.declaration.name.clone(), MonicOrigin { always_monic: true, forwarded_parameters: HashSet::new() });
+                    nested.insert(loop_statement.declaration.name.node.clone(), MonicOrigin { always_monic: true, forwarded_parameters: HashSet::new() });
                 }
                 returned.merge(monic_return_origin_in_statements(&loop_statement.body, &mut nested, local_signatures, local_summaries, dependencies, symbols));
             }
@@ -3372,3 +4307,18 @@ fn monic_return_origin_in_statements(
     }
     returned
 }
+
+/* #endregion */
+
+/// Returns if the statement is a super initialiser call (`super(...)`)
+fn is_super_initialiser_call(statement: &Statement) -> bool {
+    matches!(
+        &statement.kind,
+        StatementKind::Expression(Expression {
+            kind: ExpressionKind::Callable { callee, .. },
+            ..
+        }) if matches!(callee.kind, ExpressionKind::Super)
+    )
+}
+
+/* #endregion */
