@@ -180,7 +180,7 @@ impl Default for CoroutineInstance {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObjectLikeInstance {
-    pub definition: Arc<ObjectLikeStructure>,
+    pub definition: Arc<LinkedObject>,
     pub fields: Arc<HashMap<String, VariableEntry>>
 }
 
@@ -214,10 +214,22 @@ impl ObjectLikeHandleEquality for ObjectLikeHandle {
     fn eq(&self, other: &Self) -> bool {
         if Rc::ptr_eq(&self, &other) { return true; }
         let (a, b) = (self.borrow(), other.borrow());
-        a.definition.is_struct && b.definition.is_struct
-            && a.definition.identifier == b.definition.identifier
+        a.definition.structure.is_struct && b.definition.structure.is_struct
+            && a.definition.structure.identifier == b.definition.structure.identifier
             && a.fields == b.fields
     }
+}
+
+/// Represents an Object-Like construction in process. This holds the
+/// `LinkedObject` that allows inheritance if needed, as well as the
+/// `ObjectLikeHandle` instance.
+/// 
+/// The instance is held from construction in order to allow `this` to
+/// be usable during initialisation; The instance is pushed in as a variable.
+/// named `this`. Without the instance, `this` would point to *nothing*.
+struct Construction {
+    linked: Arc<LinkedObject>,
+    instance: ObjectLikeHandle,
 }
 
 impl fmt::Display for Value {
@@ -267,7 +279,7 @@ impl fmt::Display for Value {
             Value::EnumMember(memb) => write!(f, "{}", memb.full_name()),
 
             Value::ObjectDefinition(obj) => write!(f, "Object {}", obj.identifier),
-            Value::ObjectLike(obj_inst) => write!(f, "<{} Instance>", obj_inst.borrow().definition.identifier),
+            Value::ObjectLike(obj_inst) => write!(f, "<{} Instance>", obj_inst.borrow().definition.structure.identifier),
 
             Value::Nil => write!(f, "nil"),
         }
@@ -442,8 +454,8 @@ impl Value {
 
             (Value::ObjectDefinition(def1), Value::ObjectDefinition(def2)) => Value::Boolean(def1.identifier == def2.identifier),
             (Value::ObjectLike(obj1), Value::ObjectLike(obj2)) => Value::Boolean(Rc::as_ptr(obj1) == Rc::as_ptr(obj2)),
-            (Value::ObjectDefinition(def), Value::ObjectLike(obj)) => Value::Boolean(def.identifier == obj.borrow().definition.identifier),
-            (Value::ObjectLike(obj), Value::ObjectDefinition(def)) => Value::Boolean(def.identifier == obj.borrow().definition.identifier),
+            (Value::ObjectDefinition(def), Value::ObjectLike(obj)) => Value::Boolean(def.identifier == obj.borrow().definition.structure.identifier),
+            (Value::ObjectLike(obj), Value::ObjectDefinition(def)) => Value::Boolean(def.identifier == obj.borrow().definition.structure.identifier),
 
             _ => Value::Boolean(false),
         }
@@ -578,7 +590,7 @@ impl Value {
             Value::EnumMember(memb) => Some("EnumMemberType-".to_string() + &memb.enum_name),
 
             Value::ObjectDefinition(obj) => Some("ObjectType-".to_string() + &obj.identifier),
-            Value::ObjectLike(obj) => Some(obj.borrow().definition.identifier.clone()),
+            Value::ObjectLike(obj) => Some(obj.borrow().definition.structure.identifier.clone()),
 
             Value::Nil => None
         }
@@ -610,7 +622,7 @@ impl Value {
             Value::EnumMember(memb) => MaxType::EnumType(memb.enum_name.clone()),
 
             Value::ObjectDefinition(obj) => MaxType::ObjectType(obj.identifier.clone()),
-            Value::ObjectLike(obj) => MaxType::ObjectType(obj.borrow().definition.identifier.clone()),
+            Value::ObjectLike(obj) => MaxType::ObjectType(obj.borrow().definition.structure.identifier.clone()),
 
             Value::Nil => MaxType::NoType
         }
@@ -657,7 +669,7 @@ impl Value {
     /// E.g. variables, parameters, list slots...
     pub fn copy_on_store(&self) -> Value {
         match self {
-            Value::ObjectLike(obj) if obj.borrow().definition.is_struct =>
+            Value::ObjectLike(obj) if obj.borrow().definition.structure.is_struct =>
                 Value::new_object_like(obj.borrow().deep_copy()),
                 // Otherwise meh
                 other => other.clone()
@@ -710,7 +722,7 @@ pub struct VirtualMachine {
     /// which can be found by the name key of the scope entry
     static_scopes: HashMap<String, Arc<HashMap<String, VariableEntry>>>,
     /// A vector of all constructions of an `ObjectStructure`
-    constructions: Vec<Arc<ObjectLikeStructure>>,
+    constructions: Vec<Construction>,
     temporaries: HashMap<u64, Value>,
     /// Identical to `temporaries`, but instead stores the `MaxType`s of the temporary slots
     temporary_declared_types: HashMap<u64, MaxType>,
@@ -722,6 +734,7 @@ pub struct VirtualMachine {
 
     task_definitions: Arc<HashMap<String, TaskInfo>>,
     objects: Arc<HashMap<String, ObjectLikeStructure>>,
+    linked: HashMap<String, Arc<LinkedObject>>,
     modules: Arc<HashMap<String, Bytecode>>,
     /// Name of the current module being run
     module_name: String,
@@ -749,6 +762,7 @@ impl VirtualMachine {
             active_instructions: Arc::default(),
             task_definitions: Arc::default(),
             objects: Arc::default(),
+            linked: HashMap::new(),
             modules: Arc::default(),
             module_name: String::new(),
             enums: Arc::default(),
@@ -1037,40 +1051,40 @@ impl VirtualMachine {
                     }
                 }
 
-                Op::Construct(operand) => {
-                    let definition: Arc<ObjectLikeStructure> = match &operand.module {
-                        // A module given
-                        Some(module) => {
-                            let code = self.modules.get(module).unwrap_or_else(|| panic!("Could not find module '{module}'"));
-                            Arc::new(code.objects.get(&operand.object).unwrap_or_else(|| panic!("No object-like '{}' in '{module}'", operand.object)).clone())
-                        }
-                        // No module given => this module!
-                        None => Arc::new(self.objects.get(&operand.object).cloned()
-                            .unwrap_or_else(|| panic!("Unknown object-like given to construct: '{}'", operand.object))),
-                    };
-                    // The initialiser is a task whose parameters are the construction parameters
-                    let task = TaskInfo {
-                        entry_point: definition.initialiser_entry,
-                        parameters: definition.parameters.clone(),
-                        return_type: None
-                    };
-                    // Statics go in as an extra scope, so initialisers may read static fields
-                    let statics = self.static_scope(&definition);
-                    self.invoke_task(task, &definition.module_name, operand.argument_count, &mut ip, &mut active_instructions, vec![statics]);
-
-                    // A scope for the fields
-                    self.scopes.push(Arc::new(HashMap::new()));
-                    self.constructions.push(definition);
+                // Pretty neat: Both fit in the same hole. But for better readability purposes,
+                // Op::SuperConstruct is it's own kind
+                Op::Construct(operand) | Op::SuperConstruct(operand) => {
+                    self.begin_construction(operand, &mut ip, &mut active_instructions);
                     continue;
+                }
+
+                Op::MergeSuperFields => {
+                    let parent = self.stack.pop().unwrap_or(Value::Nil);
+                    let Value::ObjectLike(parent) = parent else {
+                        return Self::runtime_error("Super construction did not return an object instance");
+                    };
+                    let parent_fields = parent.borrow().fields.clone();
+                    let Some(child_fields) = self.scopes.last_mut() else {
+                        return Self::runtime_error("No active child construction scope for inherited fields");
+                    };
+                    // Merge the parent fields found into the childs!
+                    Arc::make_mut(child_fields).extend(parent_fields.iter()
+                        .map(|(name, entry)| (name.clone(), entry.clone())));
+                    // Now also make the construction handler extend the fields
+                    if let Some(construction) = self.constructions.last() {
+                        Arc::make_mut(&mut construction.instance.borrow_mut().fields)
+                            .extend(parent_fields.iter().map(|(name, entry)| (name.clone(), entry.clone())));
+                    }
                 }
 
                 // Finishes Contruction by creating a new instance using the `constructions` and `scopes` lists
                 Op::FinishConstruct => {
-                    let definition = self.constructions.pop().expect("FinishConstruct without Construct");
+                    // Instance is taken from construction!
+                    let Construction { instance, .. } = self.constructions.pop().expect("FinishConstruct without Construct");
                     let fields = self.scopes.pop().expect("the fields scope");
-                    let instance = Value::new_object_like(ObjectLikeInstance { definition, fields });
+                    instance.borrow_mut().fields = fields;
 
-                    self.return_from_task(Some(instance), &mut ip, &mut active_instructions);
+                    self.return_from_task(Some(Value::ObjectLike(instance)), &mut ip, &mut active_instructions);
                     continue;
                 }
 
@@ -1174,7 +1188,14 @@ impl VirtualMachine {
                     let proto_current_scope = self.scopes.last_mut();
                     if let Some(mut current_scope) = proto_current_scope {
                         let current_scope = Arc::make_mut(&mut current_scope);
-                        current_scope.insert(var_info.name.clone(), entry);
+                        current_scope.insert(var_info.name.clone(), entry.clone());
+                        // Specific to constructions: A construction instance will also update it's field with the declaration!
+                        if let Some(construction) = self.constructions.last()
+                            && construction.linked.fields.iter().any(|(_, field)| field.name == var_info.name)
+                        {
+                            Arc::make_mut(&mut construction.instance.borrow_mut().fields)
+                                .insert(var_info.name.clone(), entry);
+                        }
                     }
                     else {
                         return Self::runtime_error(format!("[IP {:04}] Scopes stack is empty", ip));
@@ -1661,13 +1682,7 @@ impl VirtualMachine {
                             self.match_range(&subject, &low_end, &high_end)?
                         }
 
-                        MatchKind::Type(r#type) => {
-                            let loaded_temp = self.stack.pop().unwrap_or(Value::Nil);
-
-                            Value::pattern_matching(&loaded_temp, r#type)
-                        }
-
-                        MatchKind::TypeWithSlot(r#type, slot) => {
+                        MatchKind::Type(r#type, slot) => {
                             let loaded_temp = self.stack.pop().unwrap_or(Value::Nil);
 
                             self.temporary_declared_types.get(slot)
@@ -1738,7 +1753,7 @@ impl VirtualMachine {
 
                         for (param, argument) in parameter_names.into_iter().zip(arguments) {
                             let typing = match param.parameter_kind {
-                                ParamKind::Required(t) => t,
+                                CodeParamKind::Required(t) => t,
                                 _ => return Err(RuntimeError::new("Can only have Required parameters in a lambda"))
                             };
 
@@ -1831,6 +1846,10 @@ impl VirtualMachine {
                     continue;
                 }
 
+                Op::CallSuper(_) => {
+                    return Self::runtime_error("Super method calls are not implemented");
+                }
+
                 Op::CallNative(call) => {
                     // Tells us if a control transfer occurred (e.g. a coroutine method being called)
                     let mut control_transferred = false;
@@ -1876,11 +1895,11 @@ impl VirtualMachine {
                         };
 
                         match &parameter.parameter_kind {
-                            ParamKind::Required(_) => forwarded.push((value, false)),
-                            ParamKind::Optional(_) => forwarded.push((value, true)),
+                            CodeParamKind::Required(_) => forwarded.push((value, false)),
+                            CodeParamKind::Optional(_) => forwarded.push((value, true)),
 
                             // Spread the list back out into individual arguments
-                            ParamKind::Variadic(_) => {
+                            CodeParamKind::Variadic(_) => {
                                 let Value::List(list) = value else {
                                     return Self::runtime_error(format!("[IP {:04}] Variadic parameter '{}' should hold a list", ip, parameter.name));
                                 };
@@ -2570,6 +2589,84 @@ impl VirtualMachine {
         }).clone()
     }
 
+    /// Begins construction of an object/struct using the operand, and taking control of the `ip` and `active` instructions.
+    /// 
+    /// This calls upon the construction like a task in order to initialise compiled fields. Static fields are taken from the
+    /// structure's own static scope (see `self.static_scopes`). Finally, a scope is pushed for the fields, and a `Construction`
+    /// is pushed with a `LinkedObject` of the object and it's module name.
+    fn begin_construction(&mut self, operand: &ConstructOperand, ip: &mut usize, active: &mut Arc<Vec<Op>>) {
+        let linked = self.linked_object(operand.module.as_deref(), &operand.object);
+        let instance = Value::new_object_like(ObjectLikeInstance {
+            definition: Arc::clone(&linked),
+            fields: Arc::new(HashMap::new()),
+        });
+        let Value::ObjectLike(instance) = instance else { unreachable!("new_object_like creates an object instance") };
+        let task = TaskInfo { entry_point: linked.structure.initialiser_entry,
+                            parameters: linked.structure.parameters.clone(), return_type: None };
+        let statics = self.static_scope(&linked.structure);
+        // The really nice part: 'this' is initialised already!
+        let this_scope = Arc::new(HashMap::from([(
+            "this".to_owned(),
+            VariableEntry::new(
+                Value::ObjectLike(Rc::clone(&instance)),
+                Modifiers { fixed: true, ..Modifiers::e_new() },
+                None,
+                None,
+            ),
+        )]));
+        self.invoke_task(
+            task,
+            &linked.structure.module_name,
+            operand.argument_count,
+            ip,
+            active,
+            vec![statics, this_scope],
+        );
+        // The fields scope, innermost
+        self.scopes.push(Arc::new(HashMap::new()));
+        self.constructions.push(Construction { linked, instance });
+    }
+
+    /// Creates an `Arc<LinkedObject>` from the given module name and object name.
+    /// 
+    /// If the module name is omitted as `None`, the *current* module name is substituted instead.
+    /// If a linked object of the module and object name already exists, it's immediately returned.
+    /// 
+    /// If not, a new `LinkedObject` is created and inserted in instead. The methods ~only~ and fields
+    /// that are shared by this object and it's *possible* parent instead resort to the child object's
+    /// properties, as override handling **should** have been done in the `Compiler`.
+    fn linked_object(&mut self, module: Option<&str>, obj_name: &String) -> Arc<LinkedObject> {
+        let module = module.unwrap_or(&self.module_name).to_owned();
+        let key = format!("{module}.{obj_name}");
+        // From the key, find the linked object
+        if let Some(found) = self.linked.get(&key) {
+            return Arc::clone(found);
+        }
+
+        // Get the structure
+        let structure = Arc::new(self.modules.get(&module)
+            .and_then(|m| m.objects.get(obj_name).cloned()).unwrap_or_else(|| panic!("No object-like '{obj_name}' in '{module}'"))
+        );
+        // Get fields and methods from the parent
+        let (mut fields, mut methods) = match &structure.parent {
+            Some(p) => {
+                let parent = self.linked_object(p.module.as_deref().or(Some(module.as_str())), &p.name);
+                (parent.fields.clone(), parent.methods.clone())
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        // Extend all, except overrides which are blown
+        fields.retain(|(_, f)| !structure.fields.iter().any(|own| own.name == f.name));
+        methods.retain(|(_, m)| !structure.methods.iter().any(|own| own.name == m.name));
+        fields.extend(structure.fields.iter().map(|f| (Arc::clone(&structure), f.clone())));
+        methods.extend(structure.methods.iter().map(|m| (Arc::clone(&structure), m.clone())));
+
+        // Create the link, and insert it in!
+        let linked = Arc::new(LinkedObject { structure, fields, methods });
+        self.linked.insert(key, Arc::clone(&linked));
+        linked
+    }
+
     /// Calls a lambda upon arguments (a vector of values).
     /// This runs the lambda on each argument individually
     pub fn call_lambda(&mut self, lambda: &RuntimeLambda, args: Vec<Value>) -> Value {
@@ -3129,7 +3226,7 @@ impl VirtualMachine {
             // Since 'this' is pushed into the current method's scopes, and binded as the object instance
             // 'this' bare alone already references the instance as a result!
             extra.push(Arc::new(HashMap::from([(String::from("this"), VariableEntry::new(
-                Value::ObjectLike(Rc::clone(handle)), Modifiers { fixed: true, ..Modifiers::e_new() }, None, None))])));
+                Value::ObjectLike(Rc::clone(handle)), Modifiers { fixed: true, ..Modifiers::e_new() }, Some(MaxType::ObjectType(handle.borrow().definition.structure.identifier.clone())), None))])));
             extra.push(Arc::clone(&handle.borrow().fields));
         }
         let argument_count = args.len() as u64;
@@ -3175,8 +3272,11 @@ impl VirtualMachine {
                         return entry.value.borrow().clone();
                     }
 
+                    // Strong note: During initialiser tasks, the fields are built from the ground up.
+                    // HOWEVER, Tasks are already omni-connected to the object instance, thus they can
+                    // always be called.
                     let definition = Arc::clone(&handle.borrow().definition);
-                    self.invoke_object_method(&definition, Some(handle), &call.name, args, ip, active_instr);
+                    self.invoke_object_method(&definition.structure, Some(handle), &call.name, args, ip, active_instr);
 
                     *control_transferred = true;
                     return Value::Nil;
@@ -3665,13 +3765,13 @@ impl VirtualMachine {
 
         arguments.reverse();
 
-        let mut kinds: Vec<ParamKind> = Vec::new();
+        let mut kinds: Vec<CodeParamKind> = Vec::new();
         for param in task.parameters.iter() {
             kinds.push(param.parameter_kind.clone());
         }
 
         // Validates arity
-        match ParamKind::validate_arity(&kinds, arguments.len()) {
+        match CodeParamKind::validate_arity(&kinds, arguments.len()) {
             Ok(()) => {},
             Err(s) => panic!("{}", s)
         };
@@ -3683,7 +3783,7 @@ impl VirtualMachine {
 
         for parameter in &task.parameters {
             let value = match &parameter.parameter_kind {
-                ParamKind::Required(typing) => {
+                CodeParamKind::Required(typing) => {
                     let argument = supplied.next().expect("arity was validated");
                     if let Some(ensurable) = typing {
                         Self::ensure_compatibility(ensurable, &argument);
@@ -3691,7 +3791,7 @@ impl VirtualMachine {
                     argument
                 }
 
-                ParamKind::Optional(typing) => match supplied.next() {
+                CodeParamKind::Optional(typing) => match supplied.next() {
                     Some(argument) => {
                         if let Some(ensurable) = typing {
                             Self::ensure_compatibility(ensurable, &argument);
@@ -3702,7 +3802,7 @@ impl VirtualMachine {
                     None => Value::Nil,
                 },
 
-                ParamKind::Variadic(typing) => {
+                CodeParamKind::Variadic(typing) => {
                     // Everything left over belongs to the variadic
                     let rest: Vec<Value> = supplied.by_ref().collect();
 
@@ -4040,7 +4140,7 @@ impl VirtualMachine {
             } else { t == &mem.enum_name }
 
             (MaxType::ObjectType(o), Value::ObjectDefinition(def)) => o == &def.identifier,
-            (MaxType::ObjectType(o), Value::ObjectLike(o_like)) => o == &o_like.borrow().definition.identifier,
+            (MaxType::ObjectType(o), Value::ObjectLike(o_like)) => o == &o_like.borrow().definition.structure.identifier,
 
             // These two are special!
             (MaxType::NoType, _) => true,
