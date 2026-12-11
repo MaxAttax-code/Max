@@ -19,6 +19,8 @@ pub enum TokenKind {
     In,
     With,
     Members,
+    Inherits,
+    Implements,
 
     Decl,
     Resort,
@@ -52,6 +54,7 @@ pub enum TokenKind {
     Skip,
     FallThrough,
     This,
+    Super,
 
     Equals,
     /// `==`
