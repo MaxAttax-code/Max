@@ -289,20 +289,17 @@ fn parse_sources(sources: Vec<SourceFile>, diags: &mut FileDiagnostics) -> Resul
         }
         seen.insert(module.clone(), source.path.clone());
 
-        let tokens = match Lexer::new(&source.text).tokenise() {
-            Ok(tokens) => tokens,
-            Err(d) => {
-                diags.entry(source.path.clone()).or_default().extend(d);
-                parsed.push(ParsedFile::failed(module, source.path, origin));
-                continue;
-            }
+        let (tokens, lex_diags) = Lexer::new(&source.text).tokenise();
+        if !lex_diags.is_empty() {
+            diags.entry(source.path.clone()).or_default().extend(lex_diags);
+            parsed.push(ParsedFile::failed(module, source.path, origin));
+            continue;
         };
         
         // Maps all statements into single collected Vec
         // as well as all Diagnostics
         let (statements, parser_diagnostics) = Parser::new(tokens).parse();
         diags.entry(source.path.clone()).or_default().extend(parser_diagnostics);
-        parsed.push(ParsedFile::failed(module.clone(), source.path.clone(), origin));
 
         let mut dependencies: Vec<String> = Vec::new();
         // A vector of where these dependencies are located by Spans
