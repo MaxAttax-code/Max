@@ -2595,25 +2595,45 @@ impl VirtualMachine {
     /// structure's own static scope (see `self.static_scopes`). Finally, a scope is pushed for the fields, and a `Construction`
     /// is pushed with a `LinkedObject` of the object and it's module name.
     fn begin_construction(&mut self, operand: &ConstructOperand, ip: &mut usize, active: &mut Arc<Vec<Op>>) {
-        let linked = self.linked_object(operand.module.as_deref(), &operand.object);
+        let (linked, parent) = self.linked_object(operand.module.as_deref(), &operand.object);
         let instance = Value::new_object_like(ObjectLikeInstance {
             definition: Arc::clone(&linked),
             fields: Arc::new(HashMap::new()),
         });
-        let Value::ObjectLike(instance) = instance else { unreachable!("new_object_like creates an object instance") };
+        let Value::ObjectLike(instance) = instance else { unreachable!("new_object_like() creates an object instance") };
         let task = TaskInfo { entry_point: linked.structure.initialiser_entry,
                             parameters: linked.structure.parameters.clone(), return_type: None };
         let statics = self.static_scope(&linked.structure);
         // The really nice part: 'this' is initialised already!
-        let this_scope = Arc::new(HashMap::from([(
+        let mut entries: HashMap<String, VariableEntry> = HashMap::new();
+        entries.insert(
             "this".to_owned(),
             VariableEntry::new(
                 Value::ObjectLike(Rc::clone(&instance)),
                 Modifiers { fixed: true, ..Modifiers::e_new() },
                 None,
                 None,
-            ),
-        )]));
+            )
+        );
+        // This'd be false if there is inheritance (so we flip it!)
+        if let Some(parent) = parent
+        {
+            let p_instance = Value::new_object_like(ObjectLikeInstance {
+                definition: Arc::clone(&parent),
+                fields: Arc::new(HashMap::new())
+            });
+            let Value::ObjectLike(p_instance) = p_instance else { unreachable!("new_object_like() creates an object instance") };
+            entries.insert(
+                "super".to_owned(),
+                VariableEntry::new(
+                    Value::ObjectLike(Rc::clone(&p_instance)),
+                    Modifiers { fixed: true, ..Modifiers::e_new() },
+                    None,
+                    None,
+                ),
+            );
+        }
+        let this_scope = Arc::new(entries);
         self.invoke_task(
             task,
             &linked.structure.module_name,
@@ -2627,7 +2647,8 @@ impl VirtualMachine {
         self.constructions.push(Construction { linked, instance });
     }
 
-    /// Creates an `Arc<LinkedObject>` from the given module name and object name.
+    /// Creates an `Arc<LinkedObject>` from the given module name and object name. The new linked object,
+    /// along with a linked object of it's parent if `Some(...)` is returned.
     /// 
     /// If the module name is omitted as `None`, the *current* module name is substituted instead.
     /// If a linked object of the module and object name already exists, it's immediately returned.
@@ -2635,12 +2656,16 @@ impl VirtualMachine {
     /// If not, a new `LinkedObject` is created and inserted in instead. The methods ~only~ and fields
     /// that are shared by this object and it's *possible* parent instead resort to the child object's
     /// properties, as override handling **should** have been done in the `Compiler`.
-    fn linked_object(&mut self, module: Option<&str>, obj_name: &String) -> Arc<LinkedObject> {
+    fn linked_object(&mut self, module: Option<&str>, obj_name: &String) -> (Arc<LinkedObject>, Option<Arc<LinkedObject>>) {
         let module = module.unwrap_or(&self.module_name).to_owned();
         let key = format!("{module}.{obj_name}");
         // From the key, find the linked object
-        if let Some(found) = self.linked.get(&key) {
-            return Arc::clone(found);
+        if let Some(found) = self.linked.get(&key).cloned() {
+            let parent = match &found.structure.parent {
+                Some(p) => Some(self.linked_object(p.module.as_deref().or(Some(module.as_str())), &p.name).0),
+                None => None
+            };
+            return (Arc::clone(&found), parent);
         }
 
         // Get the structure
@@ -2648,12 +2673,12 @@ impl VirtualMachine {
             .and_then(|m| m.objects.get(obj_name).cloned()).unwrap_or_else(|| panic!("No object-like '{obj_name}' in '{module}'"))
         );
         // Get fields and methods from the parent
-        let (mut fields, mut methods) = match &structure.parent {
+        let (mut fields, mut methods, parent) = match &structure.parent {
             Some(p) => {
-                let parent = self.linked_object(p.module.as_deref().or(Some(module.as_str())), &p.name);
-                (parent.fields.clone(), parent.methods.clone())
+                let (parent, _) = self.linked_object(p.module.as_deref().or(Some(module.as_str())), &p.name);
+                (parent.fields.clone(), parent.methods.clone(), Some(Arc::clone(&parent)))
             }
-            None => (Vec::new(), Vec::new()),
+            None => (Vec::new(), Vec::new(), None),
         };
         // Extend all, except overrides which are blown
         fields.retain(|(_, f)| !structure.fields.iter().any(|own| own.name == f.name));
@@ -2664,7 +2689,7 @@ impl VirtualMachine {
         // Create the link, and insert it in!
         let linked = Arc::new(LinkedObject { structure, fields, methods });
         self.linked.insert(key, Arc::clone(&linked));
-        linked
+        (linked, parent)
     }
 
     /// Calls a lambda upon arguments (a vector of values).
