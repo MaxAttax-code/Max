@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use max_compiler::compiler::SymbolTable;
 use max_compiler::parser::Parser;
-use max_compiler::ast::{Declaration, EnumMember, Expression, ExpressionKind, ModifierSet, ObjectLikeDefinition, TypeRef};
+use max_compiler::ast::{Declaration, EnumMember, Expression, ExpressionKind, InterfaceDefinition, ModifierSet, ObjectLikeDefinition, TypeRef};
 use max_compiler::token::{Token, TokenKind as K};
 
 use crate::documents::DocAnalysis;
@@ -206,7 +206,7 @@ fn task_with_parameters(tokens: &[Token], index: usize, locals: ScopeLocals) -> 
 
     if let Some(with) = tokens[index..end].iter().position(|t| t.kind == K::With) {
         // The parser reads `(a as int, b, ...)` and stops at the `)`. Which is like... Common sense, no?
-        if let Ok(params) = Parser::new(tokens[index + with + 1..end].to_vec()).parse_parameters() {
+        if let Ok((params, _)) = Parser::new(tokens[index + with + 1..end].to_vec()).parse_parameters() {
             for p in params {
                 let ty = p.type_ref.as_ref().map_or(MemberTy::Unknown, |t| ty_from_ref(&t.node, locals));
                 symbols.push(Symbol { name: p.name.node, ty: ty.clone(), decl_ty: ty, modifiers: None });
@@ -233,13 +233,15 @@ fn symbol_from(decl: &Declaration, stack: &[Frame], locals: ScopeLocals) -> Symb
         (declared, _) => declared.clone(),
     };
     let modifiers = Some(decl.modifiers);
-    Symbol { name: decl.name.clone(), ty, decl_ty: declared, modifiers }
+    Symbol { name: decl.name.node.clone(), ty, decl_ty: declared, modifiers }
 }
 
 /// Represents a map of enums/enum members and their respective (sub-)members
 pub type EnumMembs = Arc<HashMap<String, Vec<EnumMember>>>;
 /// A map of model names and their definitions
 pub type ObjectLikes = Arc<HashMap<String, ObjectLikeDefinition>>;
+/// A map of interface names and their contract definitions
+pub type Interfaces = Arc<HashMap<String, InterfaceDefinition>>;
 /// A map of module names and their corresponding `SymbolTable`s
 pub type Modules = HashMap<String, Arc<SymbolTable>>;
 
@@ -263,6 +265,7 @@ pub struct Scope {
     pub objects: ObjectLikes,
     /// The structs are seperated from objects to make finding specifics easier
     pub structs: ObjectLikes,
+    pub interfaces: Interfaces,
     pub modules: Modules
 }
 

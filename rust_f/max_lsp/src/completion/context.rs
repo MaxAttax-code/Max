@@ -40,6 +40,8 @@ pub enum ValueTarget {
 pub enum Context {
     Member(Vec<String>),
     TypeName,
+    Inheritable,
+    Implementable,
     TaskKind,
     ModelKind,
     Value(ValueTarget),
@@ -78,8 +80,12 @@ detecting when the prefix is alike the attribute syntax (**#\[...\]**)
   it were still being typed.
 */
 pub fn context(prefix: &str) -> Context {
-    // An unterminated string means the cursor is inside one: offer nothing
-    let Ok(tokens) = Lexer::new(prefix).tokenise() else { return Context::None };
+    let (tokens, diagnostics) = Lexer::new(prefix).tokenise();
+    if diagnostics.iter().any(|diagnostic| matches!(diagnostic.code,
+        "unterminated-string-literal" | "unterminated-block-comment"
+    )) {
+        return Context::None;
+    }
 
     let mut end = tokens.len();
     // It would be an identifier since it is not completed to the word it should be
@@ -117,6 +123,9 @@ pub fn context(prefix: &str) -> Context {
 
         Some(K::Def) => Context::TaskKind,
         Some(K::Model) => Context::ModelKind,
+
+        Some(K::Inherits) => Context::Inheritable,
+        Some(K::Implements) => Context::Implementable,
 
         // Everything before the '='
         Some(K::Equals) => value_context(&tokens[..end - 1]),
@@ -188,10 +197,6 @@ fn in_attribute_list(tokens: &[Token]) -> bool {
     }
 
     inside
-}
-
-#[cfg(test)]
-mod context_tests {
 }
 
 /**
@@ -354,7 +359,7 @@ fn field_item(f: &FieldMember, is_struct: bool) -> CompletionItem {
     let attributes = if is_struct { f.attributes.struct_markdown() } else { f.attributes.markdown() };
     CompletionItem {
         label: f.to_name(),
-        detail: Some(format!("Field '{}'", f.declaration.name)),
+        detail: Some(format!("Field '{}'", f.declaration.name.node)),
         kind: Some(CompletionItemKind::FIELD),
         documentation: Some(Documentation::MarkupContent(MarkupContent {
             kind: tower_lsp::lsp_types::MarkupKind::Markdown,
@@ -368,7 +373,7 @@ fn task_item(t: &TaskMember, is_struct: bool) -> CompletionItem {
     let attributes = if is_struct { t.attributes.struct_markdown() } else { t.attributes.markdown() };
     CompletionItem {
         label: t.to_name(),
-        detail: Some(format!("Task '{}'", t.definition.name)),
+        detail: Some(format!("Task '{}'", t.definition.name.node)),
         kind: Some(CompletionItemKind::METHOD),
         documentation: Some(Documentation::MarkupContent(MarkupContent {
             kind: tower_lsp::lsp_types::MarkupKind::Markdown,
@@ -415,9 +420,9 @@ fn member_type(ty: &MemberTy, name: &str, registry: &NativeRegistry,
                 return MemberTy::Unknown;
             };
             object.members.iter().find_map(|mem| match mem {
-                ModelMember::Field(f) if !f.attributes.is_static && f.declaration.name == name
+                ModelMember::Field(f) if !f.attributes.is_static && f.declaration.name.node == name
                     => Some(f.declaration.type_ref.as_ref().map_or(MemberTy::Unknown, |ty| ty_from_ref(&ty.node, locals))),
-                ModelMember::Task(t) if !t.attributes.is_static && t.definition.name == name
+                ModelMember::Task(t) if !t.attributes.is_static && t.definition.name.node == name
                     => Some(t.definition.return_type.as_ref().map_or(MemberTy::Unknown, |rty| ty_from_ref(&rty.node, locals))),
                 _ => None,
             }).unwrap_or(MemberTy::Unknown)
@@ -428,9 +433,9 @@ fn member_type(ty: &MemberTy, name: &str, registry: &NativeRegistry,
                 return MemberTy::Unknown;
             };
             r#struct.members.iter().find_map(|mem| match mem {
-                ModelMember::Field(f) if !f.attributes.is_static && f.declaration.name == name
+                ModelMember::Field(f) if !f.attributes.is_static && f.declaration.name.node == name
                     => Some(f.declaration.type_ref.as_ref().map_or(MemberTy::Unknown, |ty| ty_from_ref(&ty.node, locals))),
-                ModelMember::Task(t) if !t.attributes.is_static && t.definition.name == name
+                ModelMember::Task(t) if !t.attributes.is_static && t.definition.name.node == name
                     => Some(t.definition.return_type.as_ref().map_or(MemberTy::Unknown, |rty| ty_from_ref(&rty.node, locals))),
                 _ => None,
             }).unwrap_or(MemberTy::Unknown)

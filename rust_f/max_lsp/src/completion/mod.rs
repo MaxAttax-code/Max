@@ -22,7 +22,7 @@
 
 use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::{Arc, LazyLock}};
 
-use max_compiler::ast::{EnumMember, ObjectLikeDefinition};
+use max_compiler::ast::{EnumMember, InterfaceDefinition, ObjectLikeDefinition};
 use max_runtime::natives::NativeRegistry;
 use tower_lsp::lsp_types::{CompletionItem, CompletionItemKind, Documentation, MarkupContent, Position};
 use crate::{completion::{context::{Context, ValueTarget, complete_member, context, line_prefix}, scope::{MemberTy, Scope, Symbol}}, documents::{Document, ModuleCache, scope_at}};
@@ -230,9 +230,9 @@ static GENERAL_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|| {
         ("match", "Matches an expression against patterns", Some("Evaluates an expression and matches it against cases. Once a case matches, the case block runs. \
         A match statement can also have a *default* block of code using 'else'."), CompletionItemKind::KEYWORD),
         ("case", "Holds a pattern to match against", Some("Starts a case by following up with a value to match against a match statements expression. \
-        Once this case statement matches, the matching stops and runs the block of code. However, if there is no 'break' \
-        at the end of a case, the match statements falls through to the **next** case **automatically** and runs it's code, and so on \
-        until a break statement is hit, or the else case is finally evaluated."), CompletionItemKind::KEYWORD),
+        Once this case statement matches, the matching stops and runs the block of code. If there is no 'break' at the end of a case, \
+        the match statements immediately ends. However, a 'fallthrough' leads through to the **next** case **automatically** and runs it's code, and so on \
+        until a break statement is hit. Else cases cannot be fallen through to"), CompletionItemKind::KEYWORD),
         ("do", "Starts a new block of code", Some("This is identical to 'then', but better represents statements that loop over a block of code."), CompletionItemKind::KEYWORD),
         ("true", "A keyword representing 'true'", None, CompletionItemKind::KEYWORD),
         ("false", "A keyword representing 'false'", None, CompletionItemKind::KEYWORD),
@@ -245,6 +245,8 @@ static GENERAL_NAME_ITEMS: LazyLock<Completables> = LazyLock::new(|| {
         ("break", "", Some("Breaks out of a loop or statement if supported. This does *not* break out of tasks."), CompletionItemKind::KEYWORD),
         ("skip", "", Some("Skips over **one** iteration of a loop, moving back to the beginning of the loop block \
         and updating any values based on the loop as though one loop block was completed."), CompletionItemKind::KEYWORD),
+        ("fallthrough", "", Some("Specific to match cases. Allows stopping the current case's execution to fall through to the \
+        next. This errors when used in the last case, or when behind a binding pattern case."), CompletionItemKind::KEYWORD),
         ("nil", "The 'nil' value of Max", Some("Any variable of any type can be assigned nil, but it can be replaced \
         by resort values instead if you wish."), CompletionItemKind::KEYWORD),
         ("as", "Keyword used to indicate static type specification.", None, CompletionItemKind::KEYWORD),
@@ -306,6 +308,16 @@ pub fn complete(doc: &Arc<Document>, pos: Position, registry: &NativeRegistry, c
             }
             total
         },
+        Context::Inheritable => {
+            build_scope().map_or_else(Vec::new, |scope| {
+                construct_scope_items(&scope, "object")
+            })
+        },
+        Context::Implementable => {
+            build_scope().map_or_else(Vec::new, |scope| {
+                construct_scope_items(&scope, "interface")
+            })
+        }
         // function, coroutine, event, native...
         Context::TaskKind => TASK_TYPE_NAME_ITEMS.clone(),
         // object, struct, interface, repr...
@@ -346,26 +358,43 @@ pub fn complete(doc: &Arc<Document>, pos: Position, registry: &NativeRegistry, c
 enum ScopeItemKind {
     Enum(Vec<EnumMember>),
     Object(ObjectLikeDefinition),
-    Struct(ObjectLikeDefinition)
+    Struct(ObjectLikeDefinition),
+    Interface(InterfaceDefinition)
 }
 
 fn named_scope_items(scope: &Scope) -> Completables {
-    let (enums, objects, structs): (Completables, Completables, Completables) = (
-        scope.enums.iter().map(
+    let (enums, objects, structs, interfaces)
+    : (Completables, Completables, Completables, Completables) = (
+        construct_scope_items(scope, "enum"),
+        construct_scope_items(scope, "object"),
+        construct_scope_items(scope, "struct"),
+        construct_scope_items(scope, "interface")
+    );
+    let merged: Completables = [enums, objects, structs, interfaces].concat();
+    merged
+}
+
+fn construct_scope_items(scope: &Scope, kind: &str) -> Completables {
+    match kind {
+        "enum" => scope.enums.iter().map(
             |(enum_name, members)|
             documented_completion_item(enum_name, "", named_scope_item_docs(ScopeItemKind::Enum(members.clone()), Some(enum_name.clone())), CompletionItemKind::ENUM)
         ).collect(),
-        scope.objects.iter().map(
+        "object" => scope.objects.iter().map(
             |(obj_name, obj_def)|
             documented_completion_item(obj_name, "", named_scope_item_docs(ScopeItemKind::Object(obj_def.clone()), None), CompletionItemKind::CLASS)
         ).collect(),
-        scope.structs.iter().map(
+        "struct" => scope.structs.iter().map(
             |(struct_name, struct_def)|
             documented_completion_item(struct_name, "", named_scope_item_docs(ScopeItemKind::Struct(struct_def.clone()), None), CompletionItemKind::STRUCT)
-        ).collect()
-    );
-    let merged: Completables = [enums, objects, structs].concat();
-    merged
+        ).collect(),
+        "interface" => scope.interfaces.iter().map(
+            |(interf_name, interf_def)|
+            documented_completion_item(interf_name, "", named_scope_item_docs(ScopeItemKind::Interface(interf_def.clone()), None), CompletionItemKind::INTERFACE)
+        ).collect(),
+
+        _ => Vec::new()
+    }
 }
 
 /// Creates the `documentation` for a Completion item using the given `ScopeItemKind`.\
@@ -402,6 +431,52 @@ fn named_scope_item_docs(item_kind: ScopeItemKind, extra: Option<String>) -> imp
         ScopeItemKind::Struct(r#struct) => {
             object_like_item_doc(&r#struct)
         }
+
+        ScopeItemKind::Interface(interface) => {
+            let interf_name = &interface.name.node;
+            let (mut field_contracts, mut task_contracts) = (Vec::new(), Vec::new());
+            interface.members.iter().for_each(|memb| {
+                match memb {
+                    max_compiler::ast::InterfaceMember::Field(f) => {
+                        let name = &f.name.node;
+                        let r#type = f.type_ref.node.to_max_name();
+                        
+                        let full = format!("\tdecl{} {} as {};", f.modifiers.max_representation(), name, r#type);
+                        field_contracts.push(full);
+                    }
+
+                    max_compiler::ast::InterfaceMember::Task(t) => {
+                        let name = &t.name.node;
+                        let task_type = &t.task_type;
+
+                        let mut params: Vec<String> = Vec::new();
+                        for param in &t.params {
+                            let p_name = &param.name.node;
+                            let p_type = param.type_ref.clone().map_or(String::new(),
+                                |t| format!(" as {}", t.node.to_max_name())
+                            );
+                            
+                            let full_param = format!("{p_name}{p_type}");
+                            params.push(full_param);
+                        }
+                        let params = if !params.is_empty() {
+                            format!(" with ({})", params.join(", "))
+                        } else { String::new() };
+
+                        let return_type = if let Some(r_type) = &t.return_type {
+                            format!(" return {}", r_type.node.to_max_name())
+                        } else { String::new() };
+
+                        let full = format!("\tdef {task_type} {name}{params}{return_type};");
+
+                        task_contracts.push(full);
+                    }
+                }
+            });
+
+            let strung: String = format!("```max\nmodel interface {interf_name} => members\n{}\n{}\nconclude\n```", field_contracts.join("\n"), task_contracts.join("\n"));
+            strung
+        }
     }
 }
 
@@ -411,7 +486,7 @@ fn object_like_item_doc(object_like: &ObjectLikeDefinition) -> String {
     let model_type = if object_like.is_struct { "struct" } else { "object" };
     let param_info: Vec<String> = object_like.parameters.iter().map(|param| {
         let mut param_type = param.type_ref.clone().map_or(String::new(),
-            |ty| convert_typeref_name(&ty.node)
+            |ty| ty.node.to_max_name()
         );
         use max_compiler::ast::ParameterKind;
         let param_kind = match param.kind {
@@ -435,24 +510,24 @@ fn object_like_item_doc(object_like: &ObjectLikeDefinition) -> String {
             match mem {
                 ModelMember::Field(f) => {
                     let type_name = if let Some(ty) = &f.declaration.type_ref {
-                        Some(String::from(" as ") + &convert_typeref_name(&ty.node))
+                        Some(String::from(" as ") + &ty.node.to_max_name())
                     } else { None };
                     fields.push(format!(
                         "{}\tdecl {}{}",
-                        f.attributes.max_representation(false), &f.declaration.name, type_name.unwrap_or(String::new()))
+                        f.attributes.max_representation(false), &f.declaration.name.node, type_name.unwrap_or(String::new()))
                     )
                 }
 
                 ModelMember::Task(t) => {
                     let task_type = &t.definition.kind;
                     let return_type = if let Some(ty) = &t.definition.return_type {
-                        Some(String::from(" return ") + &convert_typeref_name(&ty.node))
+                        Some(String::from(" return ") + &ty.node.to_max_name())
                     } else { None };
                     // We don't need '=>' if leads to just a semicolon
                     let params = if t.definition.parameters.is_empty() { "" } else { " with (...)" };
                     tasks.push(format!(
                         "{}\tdef {} {}{}{};",
-                        t.attributes.max_representation(false), &t.definition.name, task_type, params, return_type.unwrap_or(String::new()))
+                        t.attributes.max_representation(false), &t.definition.name.node, task_type, params, return_type.unwrap_or(String::new()))
                     );
                 }
             }
@@ -465,35 +540,6 @@ fn object_like_item_doc(object_like: &ObjectLikeDefinition) -> String {
     // Our FINAL return!!! Phew
     let doc = format!("```max\n{}\n{}\nconclude\n```", beginning, body);
     doc
-}
-
-/// Converts the `max_compiler::ast::TypeRef` into string names. Whilst the compiler
-/// has a similar fn to this
-fn convert_typeref_name(typeref: &max_compiler::ast::TypeRef) -> String {
-    use max_compiler::ast::TypeRef;
-    match typeref {
-        TypeRef::Int => "int".to_owned(),
-        TypeRef::Str => "string".to_owned(),
-        TypeRef::Float => "float".to_owned(),
-        TypeRef::Boolean => "boolean".to_owned(),
-        TypeRef::Coroutine => "coroutine".to_owned(),
-        TypeRef::List(l) => if let Some(elem) = l {
-            format!("list of {}", convert_typeref_name(elem.as_ref()))
-        } else {"dynamic list".to_owned()},
-        TypeRef::Dictionary(k, v) => {
-            let keyvalue_sig = match (k, v) {
-                (Some(kk), Some(vv)) =>
-                    format!("of ({}, {})", convert_typeref_name(kk.as_ref()), convert_typeref_name(vv.as_ref())),
-                (None, Some(vv)) => format!("of (keyTypes, {})", convert_typeref_name(vv.as_ref())),
-                (Some(kk), None) => format!("of ({}, dynamic)", convert_typeref_name(kk.as_ref())),
-                (None, None) => String::new()
-            };
-            if !keyvalue_sig.is_empty() {
-                format!("dictionary {}", keyvalue_sig)
-            } else { "keyTypes/dynamic dictionary".to_owned() }
-        }
-        TypeRef::Named(n) => n.clone()
-    }
 }
 
 fn module_scope_items(scope: &Scope) -> Completables {
