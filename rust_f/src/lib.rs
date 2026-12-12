@@ -13,6 +13,9 @@ pub enum Op {
 
     DefineObject(ObjectLikeStructure),
     Construct(ConstructOperand),
+    SuperConstruct(ConstructOperand),
+    /// Merges the completed parent construction's fields into the active child construction.
+    MergeSuperFields,
     /// Simply notifies that construction has finished
     FinishConstruct,
 
@@ -48,6 +51,7 @@ pub enum Op {
     CallNative(TaskCallOperand),
     /// Specified for native module tasks
     CallNativeForward(TaskCallOperand),
+    CallSuper(SuperCallOperand),
     Return,
     ReturnValue,
     Yield,
@@ -85,7 +89,39 @@ pub enum MemberAccessType { Module, Enum, EnumMember, StaticObject, None }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Modifiers { pub open: bool, pub monic: bool, pub fixed: bool }
 
-impl Modifiers { pub fn e_new() -> Self { Modifiers { open: false, monic: false, fixed: false } } }
+impl Modifiers {
+    pub fn e_new() -> Self { Modifiers { open: false, monic: false, fixed: false } }
+
+    /// Returns modifiers unique to `self`, then modifiers unique to `other`.
+    /// This is returned as two strings, with fancy form:\
+    /// (Assuming there are three modifiers unique)\
+    /// `<modifier1>, <modifier2> or <modifier3>`
+    pub fn contrasting(&self, other: &Modifiers) -> (String, String) {
+        // You would not believe how complex this was
+        // Just a WHOLE TON of string pushing. But this is way smarter now!
+        let modifiers = [
+            ("fixed", self.fixed, other.fixed),
+            ("monic", self.monic, other.monic),
+            ("open", self.open, other.open),
+        ];
+        // Format each item into a list, but the last one ends with " or <modifier>"
+        let format_list = |items: Vec<&str>| match items.as_slice() {
+            [] => String::new(),
+            [only] => (*only).to_owned(),
+            _ => format!("{} or {}", items[..items.len() - 1].join(", "), items.last().unwrap()),
+        };
+
+        // Now we filter em out!
+        let only_self = modifiers.iter()
+            .filter_map(|(name, this, that)| (*this && !*that).then_some(*name))
+            .collect();
+        let only_other = modifiers.iter()
+            .filter_map(|(name, this, that)| (*that && !*this).then_some(*name))
+            .collect();
+
+        (format_list(only_self), format_list(only_other))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConstValue {
@@ -248,23 +284,23 @@ impl fmt::Display for MaxType {
 /// Optional: May be inputted, but not necessary to run the task.
 /// Variadic: May have an infinite number of trailing arguments.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ParamKind {
+pub enum CodeParamKind {
     Required(Option<MaxType>),
     Optional(Option<MaxType>),
     Variadic(Option<MaxType>),
 }
 
-impl ParamKind {
+impl CodeParamKind {
     /// (min, max) argument counts for a signature. `max` is None when variadic.
-    pub fn arity_range(kinds: &[ParamKind]) -> (usize, Option<usize>) {
+    pub fn arity_range(kinds: &[CodeParamKind]) -> (usize, Option<usize>) {
         let mut min = 0;
         let mut max = Some(0);
 
         for kind in kinds {
             match kind {
-                ParamKind::Required(_) => { min += 1; max = max.map(|m| m + 1); }
-                ParamKind::Optional(_) => { max = max.map(|m| m + 1); }
-                ParamKind::Variadic(_) => { max = None; }
+                CodeParamKind::Required(_) => { min += 1; max = max.map(|m| m + 1); }
+                CodeParamKind::Optional(_) => { max = max.map(|m| m + 1); }
+                CodeParamKind::Variadic(_) => { max = None; }
             }
         }
 
@@ -272,7 +308,7 @@ impl ParamKind {
     }
 
     /// Validates the arity of the given Param kinds, in order, and the count of arguments given
-    pub fn validate_arity(kinds: &[ParamKind], count: usize) -> Result<(), String> {
+    pub fn validate_arity(kinds: &[CodeParamKind], count: usize) -> Result<(), String> {
         let (min, max) = Self::arity_range(kinds);
 
         if count < min {
@@ -336,8 +372,7 @@ pub struct MemberAccessOperand {
 pub enum MatchKind {
     Value,
     Range,
-    Type(MaxType),
-    TypeWithSlot(MaxType, u64),
+    Type(MaxType, u64),
 }
 
 
@@ -348,16 +383,16 @@ pub enum MatchKind {
 
 /// The structure of a parameter within Task creation
 #[derive(Debug, Clone, PartialEq)]
-pub struct Parameter {
+pub struct CodeParameter {
     pub name: String,
-    pub parameter_kind: ParamKind
+    pub parameter_kind: CodeParamKind
 }
 
 /// An operand that feeds us the info to create a task
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskInfo {
     pub entry_point: u64,
-    pub parameters: Vec<Parameter>,
+    pub parameters: Vec<CodeParameter>,
     pub return_type: Option<MaxType>
 }
 
@@ -369,6 +404,16 @@ pub struct TaskCallOperand {
     pub argument_count: u64,
     pub has_instance_receiver: bool,
     pub is_property_accessor: bool
+}
+
+/// An operand specific to calling a super object property
+#[derive(Debug, Clone, PartialEq)]
+pub struct SuperCallOperand {
+    pub module: Option<String>,
+    /// The super-object to call, **not** the inheritor
+    pub object: String,
+    pub name: String,
+    pub argument_count: u64
 }
 
 
@@ -444,7 +489,7 @@ pub struct EnumStructure {
 /// Visibility attributes; The 'Protected' attribute would be rejected
 /// before it reaches bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Visibility {
+pub enum CodeVisibility {
     Public,
     Private
 }
@@ -454,11 +499,14 @@ pub enum Visibility {
 /// from it's modifiers.
 /// 
 /// A *static* variable can also be *fixed*, and a *private*
-/// variable can also be *open*
+/// variable can also be *open*.
+/// 
+/// Note that `is_override` is not provided as that should be
+/// solved during compile-time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldInfo {
     pub name: String,
-    pub visibility: Visibility,
+    pub visibility: CodeVisibility,
     pub is_static: bool,
     pub modifiers: Modifiers,
     pub max_type: Option<MaxType>,
@@ -474,7 +522,7 @@ pub struct FieldInfo {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MethodInfo {
     pub name: String,
-    pub visibility: Visibility,
+    pub visibility: CodeVisibility,
     pub is_static: bool,
     /// The task info is held within the method directly
     pub task: MemberTask,
@@ -487,6 +535,14 @@ pub enum MemberTask {
     Coroutine(CoroutineInfo)
 }
 
+/// Structure that points towards a name, whether in this module (`module` is none)
+/// or in another module (name contained in `module: Some(name)`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParentReference {
+    pub module: Option<String>,
+    pub name: String
+}
+
 /// An Object Structure. It holds names, parameters, the **initialiser entry**,
 /// fields and methods. This is also a Struct's *Structure*
 #[derive(Debug, Clone, PartialEq)]
@@ -494,8 +550,9 @@ pub struct ObjectLikeStructure {
     pub is_struct: bool,
     pub module_name: String,
     pub identifier: String,
+    pub parent: Option<ParentReference>,
     /// Constructor parameters
-    pub parameters: Vec<Parameter>,
+    pub parameters: Vec<CodeParameter>,
     /// Where to initialise object instances from
     pub initialiser_entry: u64,
     /// These are in order of the declarations
@@ -507,7 +564,21 @@ pub struct ObjectLikeStructure {
 
 /// Operand to construct a new object
 #[derive(Debug, Clone, PartialEq)]
-pub struct ConstructOperand { pub module: Option<String>, pub object: String, pub argument_count: u64 }
+pub struct ConstructOperand {
+    pub module: Option<String>,
+    pub object: String,
+    pub argument_count: u64
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkedObject {
+    pub structure: Arc<ObjectLikeStructure>,
+    /// Each `FieldInfo` is stored with an Arc reference to it's object owner
+    pub fields: Vec<(Arc<ObjectLikeStructure>, FieldInfo)>,
+    /// Each `MethodInfo` is stored with an Arc reference to it's object owner.\
+    /// Oh GREAT Comment-and-Paste, dude!
+    pub methods: Vec<(Arc<ObjectLikeStructure>, MethodInfo)>,
+}
 
 
 // ------------------- \\
@@ -526,7 +597,7 @@ pub struct Chunk {
 pub struct LambdaOperand {
     pub id: u64,
     pub arity: u64,
-    pub parameters: Vec<Parameter>,
+    pub parameters: Vec<CodeParameter>,
     pub captured: Vec<String>,
     pub chunk: std::sync::Arc<Chunk>
 }
