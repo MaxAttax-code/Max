@@ -1061,15 +1061,16 @@ impl VirtualMachine {
                 Op::MergeSuperFields => {
                     let parent = self.stack.pop().unwrap_or(Value::Nil);
                     let Value::ObjectLike(parent) = parent else {
-                        return Self::runtime_error("Super construction did not return an object instance");
+                        return Self::runtime_error(format!("[IP {:04}] Super construction did not return an object instance", ip));
                     };
                     let parent_fields = parent.borrow().fields.clone();
                     let Some(child_fields) = self.scopes.last_mut() else {
-                        return Self::runtime_error("No active child construction scope for inherited fields");
+                        return Self::runtime_error(format!("[IP {:04}] No active child construction scope for inherited fields", ip))
                     };
                     // Merge the parent fields found into the childs!
                     Arc::make_mut(child_fields).extend(parent_fields.iter()
                         .map(|(name, entry)| (name.clone(), entry.clone())));
+
                     // Now also make the construction handler extend the fields
                     if let Some(construction) = self.constructions.last() {
                         Arc::make_mut(&mut construction.instance.borrow_mut().fields)
@@ -1081,8 +1082,7 @@ impl VirtualMachine {
                 Op::FinishConstruct => {
                     // Instance is taken from construction!
                     let Construction { instance, .. } = self.constructions.pop().expect("FinishConstruct without Construct");
-                    let fields = self.scopes.pop().expect("the fields scope");
-                    instance.borrow_mut().fields = fields;
+                    instance.borrow_mut().fields = self.scopes.pop().expect("the fields scope");
 
                     self.return_from_task(Some(Value::ObjectLike(instance)), &mut ip, &mut active_instructions);
                     continue;
@@ -1846,8 +1846,20 @@ impl VirtualMachine {
                     continue;
                 }
 
-                Op::CallSuper(_) => {
-                    return Self::runtime_error("Super method calls are not implemented");
+                Op::CallSuper(operand) => {
+                    // Look up 'this'
+                    let Some(Value::ObjectLike(this)) = self.lookup_variable("this").map(|e| e.value.borrow().clone()) else {
+                        return Self::runtime_error("'super' can only be used inside an instance task");
+                    };
+                    // And just get the parent, pop arguments, and invoke!
+                    let parent = self.linked_object(operand.module.as_deref(), &operand.object);
+                    let mut args: Vec<Value> = (0..operand.argument_count).map(|_| self.stack.pop().unwrap_or(Value::Nil)).collect();
+                    args.reverse();
+                    // The reciever is still 'this'
+                    args.insert(0, Value::ObjectLike(Rc::clone(&this)));
+                    // Parent's table, run against THIS instance's fields
+                    self.invoke_object_method(&parent.structure, Some(this), &operand.name, args, &mut ip, &mut active_instructions);
+                    continue;
                 }
 
                 Op::CallNative(call) => {
@@ -2595,18 +2607,17 @@ impl VirtualMachine {
     /// structure's own static scope (see `self.static_scopes`). Finally, a scope is pushed for the fields, and a `Construction`
     /// is pushed with a `LinkedObject` of the object and it's module name.
     fn begin_construction(&mut self, operand: &ConstructOperand, ip: &mut usize, active: &mut Arc<Vec<Op>>) {
-        let (linked, parent) = self.linked_object(operand.module.as_deref(), &operand.object);
+        let linked = self.linked_object(operand.module.as_deref(), &operand.object);
         let instance = Value::new_object_like(ObjectLikeInstance {
             definition: Arc::clone(&linked),
-            fields: Arc::new(HashMap::new()),
+            fields: Arc::default()
         });
         let Value::ObjectLike(instance) = instance else { unreachable!("new_object_like() creates an object instance") };
         let task = TaskInfo { entry_point: linked.structure.initialiser_entry,
                             parameters: linked.structure.parameters.clone(), return_type: None };
         let statics = self.static_scope(&linked.structure);
         // The really nice part: 'this' is initialised already!
-        let mut entries: HashMap<String, VariableEntry> = HashMap::new();
-        entries.insert(
+        let entries = [(
             "this".to_owned(),
             VariableEntry::new(
                 Value::ObjectLike(Rc::clone(&instance)),
@@ -2614,26 +2625,8 @@ impl VirtualMachine {
                 None,
                 None,
             )
-        );
-        // This'd be false if there is inheritance (so we flip it!)
-        if let Some(parent) = parent
-        {
-            let p_instance = Value::new_object_like(ObjectLikeInstance {
-                definition: Arc::clone(&parent),
-                fields: Arc::new(HashMap::new())
-            });
-            let Value::ObjectLike(p_instance) = p_instance else { unreachable!("new_object_like() creates an object instance") };
-            entries.insert(
-                "super".to_owned(),
-                VariableEntry::new(
-                    Value::ObjectLike(Rc::clone(&p_instance)),
-                    Modifiers { fixed: true, ..Modifiers::e_new() },
-                    None,
-                    None,
-                ),
-            );
-        }
-        let this_scope = Arc::new(entries);
+        )];
+        let this_scope = Arc::new(HashMap::from(entries));
         self.invoke_task(
             task,
             &linked.structure.module_name,
@@ -2656,16 +2649,12 @@ impl VirtualMachine {
     /// If not, a new `LinkedObject` is created and inserted in instead. The methods ~only~ and fields
     /// that are shared by this object and it's *possible* parent instead resort to the child object's
     /// properties, as override handling **should** have been done in the `Compiler`.
-    fn linked_object(&mut self, module: Option<&str>, obj_name: &String) -> (Arc<LinkedObject>, Option<Arc<LinkedObject>>) {
+    fn linked_object(&mut self, module: Option<&str>, obj_name: &String) -> Arc<LinkedObject> {
         let module = module.unwrap_or(&self.module_name).to_owned();
         let key = format!("{module}.{obj_name}");
         // From the key, find the linked object
         if let Some(found) = self.linked.get(&key).cloned() {
-            let parent = match &found.structure.parent {
-                Some(p) => Some(self.linked_object(p.module.as_deref().or(Some(module.as_str())), &p.name).0),
-                None => None
-            };
-            return (Arc::clone(&found), parent);
+            return Arc::clone(&found);
         }
 
         // Get the structure
@@ -2673,12 +2662,12 @@ impl VirtualMachine {
             .and_then(|m| m.objects.get(obj_name).cloned()).unwrap_or_else(|| panic!("No object-like '{obj_name}' in '{module}'"))
         );
         // Get fields and methods from the parent
-        let (mut fields, mut methods, parent) = match &structure.parent {
+        let (mut fields, mut methods) = match &structure.parent {
             Some(p) => {
-                let (parent, _) = self.linked_object(p.module.as_deref().or(Some(module.as_str())), &p.name);
-                (parent.fields.clone(), parent.methods.clone(), Some(Arc::clone(&parent)))
+                let parent = self.linked_object(p.module.as_deref().or(Some(module.as_str())), &p.name);
+                (parent.fields.clone(), parent.methods.clone())
             }
-            None => (Vec::new(), Vec::new(), None),
+            None => (Vec::new(), Vec::new()),
         };
         // Extend all, except overrides which are blown
         fields.retain(|(_, f)| !structure.fields.iter().any(|own| own.name == f.name));
@@ -2689,7 +2678,7 @@ impl VirtualMachine {
         // Create the link, and insert it in!
         let linked = Arc::new(LinkedObject { structure, fields, methods });
         self.linked.insert(key, Arc::clone(&linked));
-        (linked, parent)
+        linked
     }
 
     /// Calls a lambda upon arguments (a vector of values).
