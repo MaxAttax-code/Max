@@ -6,10 +6,12 @@ use std::{collections::HashMap, path::PathBuf, sync::{Arc, OnceLock}};
 
 use max_runtime::natives::NativeRegistry;
 use max_compiler::{
-    compiler::NativeNames, error::{MaxDiagnostic, Severity}, lexer::Lexer, naming::Casing, project::{compile_project_with_overlay, normalise}, token::TokenKind as K
+    compiler::NativeNames, error::{EditKind, MaxDiagnostic, Severity}, lexer::Lexer, project::{compile_project_with_overlay, normalise}, token::TokenKind as K
 };
 
 use convert::*;
+
+use serde::{Deserialize, Serialize};
 
 use tokio::sync::RwLock;
 use tower_lsp::{
@@ -22,6 +24,16 @@ use tower_lsp::{
 };
 
 use crate::documents::{Document, ModuleCache};
+
+/// Struct to represent the data of `Fix`es coming
+/// from diagnostics in LSP form
+#[derive(Serialize, Deserialize)]
+struct FixData {
+    title: String,
+    preferred: bool,
+    version: i32,
+    edits: Vec<TextEdit>
+}
 
 struct Backend {
     client: Client,
@@ -148,55 +160,13 @@ impl LanguageServer for Backend {
     }
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
-        let uri = params.text_document.uri;
+        let uri = params.text_document.uri.clone();
         let docs = self.documents.read().await;
         let Some(doc) = docs.get(&uri) else { return Ok(None) };
 
         let mut actions= CodeActionResponse::new();
-        
-        // Nice little helper to speed this up!
-        let mut push_quick_fix = |diag: &Diagnostic, title: String, fix_kind: FixKind| {
-            let quick_fix = quick_fix(&uri, &*docs, diag, title, fix_kind);
-            if let Some(fixable) = quick_fix {
-                actions.push(fixable);
-            }
-        };
 
-        for diag in &params.context.diagnostics {
-            if diag.source.as_deref() != Some("max") { continue; }
-            let Some(NumberOrString::String(code)) = &diag.code else { continue };
-
-            // ALLLLLL the codes in the word!
-            match code.as_str() {
-                "pascal-case-recommendation" => {
-                    let old = text_in_range(&doc.text, diag.range);
-                    let new = Casing::to_pascal_case(&old);
-                    push_quick_fix(diag, format!("Rename to `{new}`"), FixKind::RenameEverywhere { old, new });
-                }
-                "for-in" => {
-                    push_quick_fix(diag, "Use 'to' instead".into(), FixKind::Replace { text: "to".into(), range: diag.range });
-                }
-                "plus-plus-usage" => {
-                    push_quick_fix(diag, "Use '+='".into(), FixKind::Replace { text: " += 1".into(), range: diag.range });
-                }
-                "minus-minus-usage" => {
-                    push_quick_fix(diag, "Use '-='".into(), FixKind::Replace { text: " -= 1".into(), range: diag.range });
-                }
-                "param-coroutine" => {
-                    push_quick_fix(diag, "Use '=>'".into(), FixKind::Replace { text: "=>".into(), range: diag.range });
-                }
-                // ---
-                // COMPILER DIAGNOSTICS
-                // ---
-                "declaration-duplicate" => {
-                    push_quick_fix(diag, "Rename with underscore".into(), FixKind::Push { text: "_".into(), position: (diag.range.start.line, diag.range.start.character) });
-                }
-                "duplicate-enum-name" => {
-                    push_quick_fix(diag, "Rename as version".into(), FixKind::Push { text: "Version".into(), position: (diag.range.end.line, diag.range.end.character) });
-                }
-                _ => {}
-            }
-        }
+        match_fix_code(&mut actions, &uri, &docs, doc, params);
 
         Ok((!actions.is_empty()).then_some(actions))
     }
@@ -241,7 +211,7 @@ impl LanguageServer for Backend {
 /// and find all identifiers by the given name. See [`span_to_range`] to
 /// understand how these found occurrences are mapped into Ranges
 fn occurrences(text: &str, name: &str) -> Vec<Range> {
-    let Ok(tokens) = Lexer::new(text).tokenise() else { return vec![] };
+    let (tokens, _) = Lexer::new(text).tokenise();
 
     tokens.iter().enumerate()
         .filter(|(i, t)| {
@@ -305,12 +275,12 @@ impl Backend {
             Ok(Ok(analysis)) => {
                 for (path, diagnostics) in analysis.diagnostics {
                     if let Some(uri) = url_for.get(&path) {
-                        let Some((_, _, text)) = open.iter().find(|(open_uri, _, _)| open_uri == uri) else {
+                        let Some((_, version, text)) = open.iter().find(|(open_uri, _, _)| open_uri == uri) else {
                             continue;
                         };
                         by_file.insert(
                             uri.clone(),
-                            diagnostics.iter().map(|diagnostic| Self::to_diagnostic(diagnostic, text)).collect(),
+                            diagnostics.iter().map(|diagnostic| Self::to_diagnostic(diagnostic, text, *version)).collect(),
                         );
                     }
                 }
@@ -338,7 +308,7 @@ impl Backend {
 
     /// Converts a MaxDiagnostic and it's given message into an LSP Diagnostic.
     /// 
-    fn to_diagnostic(diagnostic: &MaxDiagnostic, text: &str) -> Diagnostic {
+    fn to_diagnostic(diagnostic: &MaxDiagnostic, text: &str, version: i32) -> Diagnostic {
         let span = diagnostic.span;
         let severity = match diagnostic.severity {
             Severity::Error => DiagnosticSeverity::ERROR,
@@ -356,6 +326,35 @@ impl Backend {
             code: Some(NumberOrString::String(diagnostic.code.to_owned())),
             source: Some("max".into()),
             message: diagnostic.message.clone(),
+            // What the jumble mumble is this
+            data: (!diagnostic.fixes.is_empty()).then(|| serde_json::to_value(
+                // For each fix in the diagnostic create Fix Data
+                diagnostic.fixes.iter().map(|fix| FixData {
+                    title: fix.title.clone(), preferred: fix.preferred, version,
+                    // Each fix will give a Text Edit
+                    edits: fix.edits.iter().flat_map(|edit| match &edit.edit_kind {
+                        EditKind::CutAndMove { place_at } => {
+                            // Get the range to cut
+                            let source_range = span_to_range(text, edit.span);
+                            // Find the text within the range
+                            let moved_text = text_in_range(text, source_range);
+                            // Now we can place the found text in it's destination!
+                            let destination = span_to_range(text, *place_at).start;
+                            vec![
+                                TextEdit { range: source_range, new_text: String::new() },
+                                TextEdit {
+                                    range: Range::new(destination, destination),
+                                    new_text: moved_text,
+                                },
+                            ]
+                        }
+                        _ => vec![TextEdit {
+                            range: span_to_range(text, edit.span),
+                            new_text: edit.new_text.clone(),
+                        }],
+                    }).collect()
+                }).collect::<Vec<_>>()
+            ).unwrap()),
             ..Default::default()
         }
     }
@@ -380,9 +379,11 @@ impl Backend {
 
 enum FixKind {
     /// Replace exactly the diagnostics range
+    #[allow(dead_code)]
     Replace { text: String, range: Range },
     /// Rename every reference to an identifier
     RenameEverywhere { old: String, new: String },
+    #[allow(dead_code)]
     /// Push text into the given position
     Push { text: String, position: (u32, u32) }
 }

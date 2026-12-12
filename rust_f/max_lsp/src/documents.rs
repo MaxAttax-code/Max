@@ -2,22 +2,22 @@ use std::{collections::HashMap, path::PathBuf, sync::{Arc, OnceLock, RwLock}, ti
 
 use max_compiler::{ast::{Declaration, ModelDefinition, Statement, StatementKind}, compiler::SymbolTable, lexer::Lexer, parser::Parser, token::{Token, TokenKind as K}};
 
-use crate::completion::scope::{EnumMembs, Modules, ObjectLikes, Pos, Scope, ScopeLocals, symbols_at};
+use crate::completion::scope::{EnumMembs, Interfaces, Modules, ObjectLikes, Pos, Scope, ScopeLocals, symbols_at};
 
 /// Builds the [`DocAnalysis`] for a document, using a [`Lexer`] to provide the statements to collect.
 ///
 /// `cursor_line` is **1-based**, to match the spans in the AST; callers convert from LSP's
 /// 0-based lines with `+ 1`.
 ///
-/// It lexes and parses the whole document on every call. The parser's error recovery returns
-/// whatever statements it managed to read, so a half-typed line costs only itself. But a
-/// **lexer** error (unterminated string or block comment) gives an empty scope, because
-/// tokenising currently stops at the first error.
-pub fn analyse(text: &str) -> Option<DocAnalysis> {
+/// It lexes and parses the whole document on every call. The lexer preserves tokens around
+/// recoverable errors, and the parser's error recovery returns whatever statements it managed
+/// to read, so a half-typed line costs only itself. An unterminated string or block comment
+/// consumes the rest of the document, so declarations after it are naturally unavailable.
+pub fn analyse(text: &str) -> DocAnalysis {
     let mut doc = DocAnalysis { ..Default::default() };
 
-    // A lexer error anywhere (unterminated string/comment) means no scope for now
-    let Ok(tokens) = Lexer::new(text).tokenise() else { return None; };
+    // Keep partial tokens so declarations outside a recoverable lexer error remain available.
+    let (tokens, _) = Lexer::new(text).tokenise();
     
     // Tokens is what helps us find the declarations
     for (i, token) in tokens.iter().enumerate() {
@@ -43,6 +43,8 @@ pub fn analyse(text: &str) -> Option<DocAnalysis> {
                             Arc::make_mut(&mut doc.objects).insert(obj.name.node.clone(), obj.clone());
                         }
                     }
+                    ModelDefinition::Interface(interf) =>
+                        { Arc::make_mut(&mut doc.interfaces).insert(interf.name.node.clone(), interf.clone()); }
                 }
             }
             StatementKind::Using(u) => { doc.using.push(u.module.clone()); }
@@ -50,7 +52,7 @@ pub fn analyse(text: &str) -> Option<DocAnalysis> {
             _ => {}
         }
     }
-    Some(doc)
+    doc
 }
 
 pub fn scope_at(doc_analysis: &DocAnalysis, modules: Modules, cursor: Pos) -> Scope {
@@ -63,7 +65,8 @@ pub fn scope_at(doc_analysis: &DocAnalysis, modules: Modules, cursor: Pos) -> Sc
         enums: Arc::clone(&doc_analysis.enums),
         objects: Arc::clone(&doc_analysis.objects),
         structs: Arc::clone(&doc_analysis.structs),
-        modules
+        interfaces: Arc::clone(&doc_analysis.interfaces),
+        modules,
     };
     scope
 }
@@ -84,6 +87,7 @@ pub struct DocAnalysis {
     pub enums: EnumMembs,
     pub objects: ObjectLikes,
     pub structs: ObjectLikes,
+    pub interfaces: Interfaces,
     /// Module names we are using
     pub using: Vec<String>,
     /// Holds the token index of the `decl` start, and keeps a value
@@ -101,7 +105,7 @@ pub struct Document {
 
 impl Document {
     pub fn analysis(&self) -> Option<Arc<DocAnalysis>> {
-        self.analysis.get_or_init(|| analyse(&self.text).map(Arc::new)).clone()
+        self.analysis.get_or_init(|| Some(Arc::new(analyse(&self.text)))).clone()
     }
 }
 
@@ -150,7 +154,7 @@ impl ModuleCache {
         }
 
         // Just create an analysis and get the table from there
-        let analysis = analyse(&std::fs::read_to_string(&normalised_path).ok()?)?;
+        let analysis = analyse(&std::fs::read_to_string(&normalised_path).ok()?);
         let table = Arc::new(SymbolTable::completion_statements(module, &analysis.statements));
         self.tables.write().unwrap().insert(normalised_path, (stamp, Arc::clone(&table)));
         Some(table)
