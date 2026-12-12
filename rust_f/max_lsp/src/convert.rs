@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use max_compiler::ast::Span;
+use max_compiler::{ast::Span, naming::Casing};
 use tower_lsp::lsp_types::*;
 use crate::{Document, FixKind, occurrences};
 
@@ -91,10 +91,80 @@ pub fn span_to_range(text: &str, span: Span) -> Range {
     )
 }
 
-/// Text of a single-line range. LSP columns are UTF-16 units, not chars or bytes
+/// Text in an LSP range. Character positions are UTF-16 units, not chars or bytes.
 pub fn text_in_range(text: &str, range: Range) -> String {
-    let line = text.lines().nth(range.start.line as usize).unwrap_or("");
-    let units: Vec<u16> = line.encode_utf16().collect();
-    let (s, e) = (range.start.character as usize, range.end.character as usize);
-    String::from_utf16_lossy(units.get(s..e.min(units.len())).unwrap_or(&[]))
+    let start = position_to_byte(text, range.start);
+    let end = position_to_byte(text, range.end);
+    text.get(start..end).unwrap_or_default().to_owned()
+}
+
+fn position_to_byte(text: &str, position: Position) -> usize {
+    let mut line_start = 0;
+    for _ in 0..position.line {
+        let Some(newline) = text[line_start..].find('\n') else { return text.len() };
+        line_start += newline + 1;
+    }
+
+    let line_end = text[line_start..]
+        .find('\n')
+        .map_or(text.len(), |offset| line_start + offset);
+    let content_end = if line_end > line_start && text.as_bytes()[line_end - 1] == b'\r' {
+        line_end - 1
+    } else {
+        line_end
+    };
+
+    let mut utf16_column = 0;
+    for (offset, character) in text[line_start..content_end].char_indices() {
+        if utf16_column >= position.character {
+            return line_start + offset;
+        }
+        utf16_column += character.len_utf16() as u32;
+    }
+    content_end
+}
+
+/// Matches the given code to a quick-fix, and pushes it to the `CodeActionResponse`
+pub fn match_fix_code(actions: &mut CodeActionResponse, uri: &Url, docs: &HashMap<Url, Arc<Document>>, doc: &Arc<Document>, params: CodeActionParams) {
+    // Nice little helper to speed this up!
+    let push_quick_fix = |actions: &mut Vec<CodeActionOrCommand>, diag: &Diagnostic, title: String, fix_kind: FixKind| {
+        let quick_fix = quick_fix(&uri, &*docs, diag, title, fix_kind);
+        if let Some(fixable) = quick_fix {
+            actions.push(fixable);
+        }
+    };
+
+    for diag in &params.context.diagnostics {
+        if let Some(fixes) = diag.data.clone().and_then(|data| serde_json::from_value::<Vec<crate::FixData>>(data).ok()) {
+            for fix in fixes.into_iter().filter(|f| f.version == doc.version) {
+                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                    title: fix.title,
+                    kind: Some(CodeActionKind::QUICKFIX),
+                    diagnostics: Some(vec![diag.clone()]),
+                    is_preferred: Some(fix.preferred),
+                    edit: Some(WorkspaceEdit {
+                        changes: Some(HashMap::from([(uri.clone(), fix.edits)])), ..Default::default() }),
+                    ..Default::default()
+                }));
+            }
+            continue;
+        }
+        if diag.source.as_deref() != Some("max") { continue; }
+        let Some(NumberOrString::String(code)) = &diag.code else { continue };
+
+        // ALLLLLL the codes in the world!
+        // Well, wrong. Most codes just send their fixes as data anyways
+        match code.as_str() {
+            "pascal-case-recommendation" => {
+                let old = text_in_range(&doc.text, diag.range);
+                let new = Casing::to_pascal_case(&old);
+                push_quick_fix(actions, diag, format!("Rename to `{new}`"), FixKind::RenameEverywhere { old, new });
+            }
+            // ---
+            // COMPILER DIAGNOSTICS
+            // ---
+            // Currently none ;(
+            _ => {}
+        }
+    }
 }

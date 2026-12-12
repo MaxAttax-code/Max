@@ -9,3 +9,5 @@ max_runtime = { path = "../max_runtime" }
 max_bytecode = { path = ".." }
 tower-lsp = "0.20"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "sync"] }
+serde_json = "1.0.154"
+serde = "1.0.229"
