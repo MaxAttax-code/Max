@@ -373,6 +373,11 @@ pub fn format_to_string(val: Value) -> String {
             format!("{{\n{}\n}}", entries.join(",\n"))
         }
 
+        Value::Tuple(tuple) => {
+            let formatted_items: Vec<String> = tuple.borrow().items.iter().map(|item| item.to_string()).collect();
+            format!("({})", formatted_items.join(", "))
+        }
+
         Value::Boolean(b) => format!("{}", b),
         Value::Possible(possible) => match possible.borrow().current {
             Some(value) => format!("{}", value),
@@ -386,7 +391,7 @@ pub fn format_to_string(val: Value) -> String {
         Value::EnumMember(memb) => format!("{}", memb.full_name()),
 
         Value::ObjectDefinition(obj_def) => format!("{}", obj_def.identifier),
-        Value::ObjectLike(object) => format!("{}", object.borrow().definition.identifier),
+        Value::ObjectLike(object) => format!("{}", object.borrow().definition.structure.identifier),
 
         Value::Nil => format!("nil"),
     }

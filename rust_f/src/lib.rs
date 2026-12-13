@@ -6,6 +6,7 @@ pub enum Op {
     Constant(ConstValue),
     MakeList(u32),
     MakeDictionary(u32),
+    MakeTuple(u32),
     CreateCoroutine(CoroutineInfo),
     DefineEnum(EnumStructure),
     Lambda(Arc<LambdaOperand>),
@@ -132,7 +133,8 @@ pub enum ConstValue {
     Possible,
     Nil,
     List(Vec<ConstValue>),
-    Dictionary(Vec<(ConstValue, ConstValue)>)   
+    Dictionary(Vec<(ConstValue, ConstValue)>),
+    Tuple(Vec<ConstValue>),
 }
 
 
@@ -160,6 +162,7 @@ pub enum MaxType {
 
     ListType(Option<Box<MaxType>>),
     DictionaryType(Option<Box<MaxType>>, Option<Box<MaxType>>),
+    TupleType(Vec<MaxType>),
 
     TaskType(usize), // I.e. Lambdas
     // All models can be types
@@ -263,6 +266,11 @@ impl fmt::Display for MaxType {
 
                 _ => write!(f, "DictionaryType"),
             },
+
+            MaxType::TupleType(principals) => {
+                let names: Vec<String> = principals.iter().map(|pr| pr.to_string()).collect();
+                write!(f, "TupleType<{}>", names.join(", "))
+            }
 
             MaxType::CoroutineType => write!(f, "CoroutineType"),
             MaxType::TaskType(_) => write!(f, "TaskType"),

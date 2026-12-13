@@ -24,6 +24,7 @@ pub enum Value {
 
     List(Rc<RefCell<ListValue>>),
     Dictionary(Rc<RefCell<DictionaryValue>>),
+    Tuple(Rc<RefCell<TupleValue>>),
 
     Boolean(bool),
     Possible(PossibleHandle),
@@ -85,6 +86,13 @@ pub struct DictionaryValue {
     pub allow_duplicates: Option<bool>,
     pub keys: Vec<Value>,
     pub values: Vec<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TupleValue {
+    /// If you want specify one item in the tuple, the rest must be specified as well
+    pub principal_type: Option<Vec<MaxType>>,
+    pub items: Vec<Value>,
 }
 
 /// A special handle containing a possible signal for a possible value
@@ -265,6 +273,14 @@ impl fmt::Display for Value {
                 write!(f, "{{\n{}\n}}", entries.join(",\n"))
             }
 
+            Value::Tuple(tuple) => {
+                let tuple = tuple.borrow();
+                // A tuple of one element or less is not read as a tuple anyways
+
+                let formatted_items: Vec<String> = tuple.items.iter().map(|item| item.to_string()).collect();
+                write!(f, "({})", formatted_items.join(", "))
+            }
+
             Value::Boolean(b) => write!(f, "{}", b),
             Value::Possible(possible) => match possible.borrow().current {
                 // Write either the evaluated bool or possible
@@ -361,6 +377,10 @@ impl Value {
         })))
     }
 
+    pub fn new_tuple(principal_type: Option<Vec<MaxType>>, items: Vec<Value>) -> Self {
+        Value::Tuple(Rc::new(RefCell::new(TupleValue { principal_type, items })))
+    }
+
     /// Helper function to quicky create a new Object-like value form the given instance
     pub fn new_object_like(handle: ObjectLikeInstance) -> Self {
         Value::ObjectLike(Rc::new(RefCell::new(handle)))
@@ -395,7 +415,13 @@ impl Value {
                     keys,
                     values,
                 )
-            }
+            },
+            ConstValue::Tuple(t) => Value::new_tuple(
+                None,
+                t.iter().map(|c|
+                    Value::from_const(c)
+                ).collect()
+            ),
         }
     }
 
@@ -445,6 +471,20 @@ impl Value {
 
             (Value::String(a), Value::String(b)) => Value::Boolean(a == b),
             (Value::Nil, Value::Nil) => Value::Boolean(true),
+
+            // With lists and dictionaries, the element types do not matter
+            (Value::List(l1), Value::List(l2)) => Value::Boolean(l1.borrow().items == l2.borrow().items),
+            (Value::Dictionary(d1), Value::Dictionary(d2)) => {
+                let d1 = d1.borrow(); let d2 = d2.borrow();
+                let (keys1, values1) = (&d1.keys, &d1.values);
+                let (keys2, values2) = (&d2.keys, &d2.values);
+
+                if keys1 == keys2 && values1 == values2 {
+                    Value::Boolean(true)
+                } else {
+                    Value::Boolean(false)
+                }
+            },
 
             (Value::Coroutine(co1), Value::Coroutine(co2)) => Value::Boolean(Rc::ptr_eq(co1, co2)),
             (Value::Lambda(lambda1), Value::Lambda(lambda2)) => Value::Boolean(lambda1.definition.id == lambda2.definition.id),
@@ -582,6 +622,7 @@ impl Value {
 
             Value::List(..) => Some("ListType".into()),
             Value::Dictionary(..) => Some("DictionaryType".into()),
+            Value::Tuple(..) => Some("TupleType".into()),
 
             Value::Coroutine(..) => Some("CoroutineType".into()),
             Value::Lambda(..) => Some("LambdaType".into()),
@@ -598,7 +639,6 @@ impl Value {
 
     /// Gets the type the value would be
     pub fn get_type(&self) -> MaxType {
-        
         match self {
             Value::String(..) => MaxType::StringType,
 
@@ -613,6 +653,7 @@ impl Value {
 
             Value::List(..) => Value::get_iterable_type_name(&self),
             Value::Dictionary(..) => Value::get_iterable_type_name(&self),
+            Value::Tuple(..) => Value::get_iterable_type_name(&self),
 
             Value::Coroutine(..) => MaxType::CoroutineType,
             // Keep in mind that the lambdas arity is kept within it's definition (metadata)
@@ -638,6 +679,11 @@ impl Value {
                     d.key_type.clone().map(Box::new),
                     d.value_type.clone().map(Box::new),
                 )
+            }
+
+            Value::Tuple(t) => {
+                let t = t.borrow();
+                MaxType::TupleType(t.principal_type.clone().map_or_else(Vec::new, |mts| mts))
             }
 
             _ => val.get_type()
@@ -847,13 +893,13 @@ impl VirtualMachine {
                 }
 
                 Op::MakeList(number) => {
-                    let mut listables: Vec<Value> = vec![];
+                    let items_count = *number as i32;
+                    let mut listables: Vec<Value> = Vec::new();
 
-                    for _index in 0..*number as i64 {
-                        if let Some(object) = self.stack.pop() {
-                            // Insert at the beginning
-                            listables.insert(0, object.copy_on_store());
-                        }
+                    for _ in 0..items_count {
+                        let item = self.stack.pop().unwrap_or(Value::Nil);
+                        // Insert at the beginning
+                        listables.insert(0, item.copy_on_store());
                     }
 
                     self.stack.push(Value::new_list(None, listables));
@@ -861,11 +907,10 @@ impl VirtualMachine {
 
                 Op::MakeDictionary(amount) => {
                     let entry_count = *amount as i32;
+                    let mut keys_list: Vec<Value> = Vec::new();
+                    let mut values_list: Vec<Value> = Vec::new();
 
-                    let mut keys_list: Vec<Value> = vec![];
-                    let mut values_list: Vec<Value> = vec![];
-
-                    for _count in 0..entry_count {
+                    for _ in 0..entry_count {
                         // We pop value first because we are starting from the top of the stack. Remember?
                         let val = self.stack.pop().unwrap_or(Value::Nil);
                         let key = self.stack.pop().unwrap_or(Value::Nil);
@@ -885,6 +930,18 @@ impl VirtualMachine {
                     dictionary.ensure_no_duplicate_keys();
 
                     self.stack.push(dictionary);
+                }
+
+                Op::MakeTuple(number) => {
+                    let items_count = *number as i32;
+                    let mut items: Vec<Value> = Vec::new();
+
+                    for _ in 0..items_count {
+                        let item = self.stack.pop().unwrap_or(Value::Nil);
+                        items.insert(0, item.copy_on_store());
+                    }
+
+                    self.stack.push(Value::new_tuple(None, items))
                 }
 
                 Op::CreateCoroutine(coroutine_info) => {
@@ -4138,6 +4195,28 @@ impl VirtualMachine {
                 };
                 key_ok && val_ok
             },
+
+            (MaxType::TupleType(principal_type), Value::Tuple(tup_val)) => {
+                let tup_val = tup_val.borrow();
+                let principal_len = principal_type.len();
+                // Specified type length must match
+                if principal_len != tup_val.items.len() {
+                    return false;
+                }
+                if let Some(tup_types) = &tup_val.principal_type {
+                    if tup_types != principal_type {
+                        return false;
+                    }
+                }
+                // No typing means requiring an implicit check
+                else {
+                    let implied: &Vec<MaxType> = &tup_val.items.iter().map(|val| val.get_type()).collect();
+                    if implied != principal_type {
+                        return false;
+                    }
+                }
+                true
+            }
 
             (MaxType::CoroutineType, Value::Coroutine(_)) => true,
             (MaxType::TaskType(t), Value::Lambda(l)) => {

@@ -660,6 +660,11 @@ fn value_to_string_via_seperator(value: &Value, seperator: &str) -> String {
 
             mapped.join(seperator)
         }
+        Value::Tuple(tuple) => {
+            let items = tuple.borrow().items.clone();
+            let collected: Vec<String> = items.iter().map(|item| value_to_string_via_seperator(item, seperator)).collect();
+            collected.join(seperator)
+        }
         // Unfortunately, coroutines don't pass in their name. So this is the best we can do
         Value::Coroutine(_) => String::from("CoroutineInstance"),
         Value::Lambda(lam) => {
@@ -679,7 +684,7 @@ fn value_to_string_via_seperator(value: &Value, seperator: &str) -> String {
         Value::EnumMember(member) => format!("{}", member.full_name()),
 
         Value::ObjectDefinition(obj_def) => format!("{}", obj_def.identifier),
-        Value::ObjectLike(object) => format!("{}", object.borrow().definition.identifier)
+        Value::ObjectLike(object) => format!("{}", object.borrow().definition.structure.identifier)
     };
 
     string
