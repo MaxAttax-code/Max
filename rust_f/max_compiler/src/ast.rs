@@ -65,6 +65,7 @@ pub enum TypeRef {
     Coroutine,
     List(Option<Box<TypeRef>>),
     Dictionary(Option<Box<TypeRef>>, Option<Box<TypeRef>>),
+    Tuple(Vec<TypeRef>),
     Named(String),
 }
 
@@ -91,6 +92,11 @@ impl TypeRef {
                 if !keyvalue_sig.is_empty() {
                     format!("dictionary {}", keyvalue_sig)
                 } else { "keyTypes/dynamic dictionary".to_owned() }
+            }
+            TypeRef::Tuple(tys) => {
+                let tys: Vec<String> = tys.iter().map(|t| t.to_max_name()).collect();
+                let joined = tys.join(", ");
+                format!("tuple of ({})", joined)
             }
             TypeRef::Named(n) => n.clone()
         }
@@ -186,6 +192,7 @@ pub enum ExpressionKind {
     Nil,
     List(Vec<Expression>),
     Dictionary(Vec<(Expression, Expression)>),
+    Tuple(Vec<Expression>),
 
     Variable(String),
     This,
@@ -515,10 +522,19 @@ pub struct InterfaceDefinition {
     pub members: Vec<InterfaceMember>
 }
 
+/// Reprs are special; This struct will be the singular source of info
+/// in the compile for Reprs, no need for conversion between other types.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReprInformation {
+    pub name: Spanned<String>,
+    pub principal_type: Spanned<TypeRef>
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelDefinition {
     ObjectLike(ObjectLikeDefinition),
-    Interface(InterfaceDefinition)
+    Interface(InterfaceDefinition),
+    Repr(ReprInformation)
 }
 
 /*

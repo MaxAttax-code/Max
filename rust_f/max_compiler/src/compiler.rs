@@ -125,7 +125,8 @@ pub enum SymbolInfo {
     Event { parameters: Vec<ParamSignature> },
     Enum(Vec<EnumMember>),
     ObjectLike(ObjectLikeSignature),
-    Interface(InterfaceStructure)
+    Interface(InterfaceStructure),
+    Repr(ReprInformation)
 }
 
 /**
@@ -178,6 +179,8 @@ impl SymbolTable {
                         { contents.insert(object.name.node.clone(), SymbolInfo::ObjectLike(ObjectLikeSignature::from_definition(object))); }
                     ModelDefinition::Interface(interf) =>
                         { contents.insert(interf.name.node.clone(), SymbolInfo::Interface(InterfaceStructure::from_definition(interf))); },
+                    ModelDefinition::Repr(repr) =>
+                        { contents.insert(repr.name.node.clone(), SymbolInfo::Repr(repr.clone())); }
                 },
 
                 _ => {}
@@ -564,6 +567,7 @@ pub struct Compiler<'a> {
     local_objects: HashMap<String, ObjectLikeSignature>,
 
     interfaces: Arc<HashMap<String, InterfaceStructure>>,
+    reprs: Arc<HashMap<String, ReprInformation>>,
 
     model_context: Option<ModelContext>,
 
@@ -606,6 +610,7 @@ impl<'a> Compiler<'a> {
             objects: Arc::default(),
             local_objects: HashMap::new(),
             interfaces: Arc::default(),
+            reprs: Arc::default(),
             model_context: None,
             coroutines: Arc::default(),
             enums: Arc::default(),
@@ -637,6 +642,7 @@ impl<'a> Compiler<'a> {
             objects: self.objects.clone(),
             local_objects: self.local_objects.clone(),
             interfaces: self.interfaces.clone(),
+            reprs: self.reprs.clone(),
             model_context: self.model_context.clone(),
             coroutines: self.coroutines.clone(),
             enums: self.enums.clone(),
@@ -655,8 +661,9 @@ impl<'a> Compiler<'a> {
         let mut diagnostics: Vec<MaxDiagnostic> = Vec::new();
         self.local_monic_returns = monic_returning_tasks(statements, self.dependencies, &self.compile_context.symbols);
 
-        // Since interfaces are only compile time contracts, we can keep them in an Arc for it's life
-        let interfaces= Arc::make_mut(&mut self.interfaces);
+        // Since interfaces and repr are only compile time, we can keep them in an Arc for it's life
+        let interfaces = Arc::make_mut(&mut self.interfaces);
+        let reprs = Arc::make_mut(&mut self.reprs);
 
         // Pass 1: learn every top-level symbol, so types and member chains can refer to them defined later
         for statement in statements {
@@ -680,6 +687,9 @@ impl<'a> Compiler<'a> {
                         
                         ModelDefinition::Interface(interface) =>
                             { interfaces.insert(interface.name.node.clone(), InterfaceStructure::from_definition(interface)); },
+
+                        ModelDefinition::Repr(repr) =>
+                            { reprs.insert(repr.name.node.clone(), repr.clone()); }
                     }
                 }
 
@@ -1077,12 +1087,20 @@ impl<'a> Compiler<'a> {
                 },
             ),
 
+            TypeRef::Tuple(principals) =>
+                bc::MaxType::TupleType(principals.iter().map(|ty| self.convert_type(ty, span))
+                    .collect::<Result<Vec<bc::MaxType>, MaxDiagnostic>>()?),
+
             TypeRef::Named(name) => {
                 if self.find_enum_members(name).is_some() {
                     bc::MaxType::EnumType(name.clone())
                 }
                 else if self.resolve_object_like(name).is_some() {
                     bc::MaxType::ObjectType(name.clone())
+                }
+                else if let Some(repr) = self.resolve_repr_by_name(name) {
+                    let r#type = &repr.principal_type.node;
+                    self.convert_type(r#type, span)?
                 }
                 else {
                     return Err(error(span, "unknown-type", format!("Unknown type '{name}'")));
@@ -1113,6 +1131,22 @@ impl<'a> Compiler<'a> {
                 Ok(bc::CodeParameter { name: p.name.node.clone(), parameter_kind })
             })
             .collect()
+    }
+
+    fn resolve_repr_by_name(&self, name: &str) -> Option<ReprInformation> {
+        if let Some(repr) = self.reprs.get(name) {
+            return Some(repr.clone());
+        }        
+
+        for dependency in self.dependencies {
+            if let Some(table) = self.compile_context.symbols.get(dependency)
+                && let Some(SymbolInfo::Repr(repr)) = table.contents.get(name)
+            {
+                return Some(repr.clone());
+            }
+        }
+
+        None
     }
 
     /* #endregion */
@@ -1229,9 +1263,7 @@ impl<'a> Compiler<'a> {
         Ok(Binding { fixed, variadic })
     }
 
-    // ---------------------------- //
-    // ----------- ENUMS ---------- //
-    // ---------------------------- //
+    /* #region ENUMS */
 
     fn find_enum_members<'s>(&'s self, name: &str) -> Option<&'s [EnumMember]> {
         if let Some(members) = self.local_enums.get(name) {
@@ -1449,6 +1481,8 @@ impl<'a> Compiler<'a> {
         }
         Ok(())
     }
+
+    /* #endregion */
 
     /* #region COMPILING STATEMENTS */
 
@@ -2390,6 +2424,27 @@ impl<'a> Compiler<'a> {
                 ExpressionKind::Super => {
                     self.check_super(target.span)?;
                     self.check_super_member(member, MemberKindTag::Task, callee.span)?;
+
+                    if is_fixed && self.compile_context.natives.transmutation_tasks.contains(member) {
+                        return Err(error(target.span, "fixed-variable-mutation", "Cannot call a transmutational task through a fixed variable"));
+                    }
+
+                    // DON'T compile the instance; `this` is still what will be affected
+                    let count = self.compile_call_arguments(member, None, arguments, callee.span, false)?;
+
+                    let current = &self.model_context.as_ref().unwrap().name;
+                    let Some(current) = self.local_objects.get(current) else { unreachable!("Model context always exist as local object") };
+                    let parent = current.parent.as_ref().unwrap();
+                    let (parent, module) = self.find_object_sig_origin(&parent.node).unwrap_or_else(|| unreachable!("Parent is validated already"));
+
+                    self.emit(bc::Op::CallSuper(bc::SuperCallOperand {
+                        module: module,
+                        object: parent.name.clone(),
+                        name: member.clone(),
+                        argument_count: count
+                    }));
+
+                    return Ok(());
                 }
 
                 _ => {}
@@ -2754,8 +2809,9 @@ impl<'a> Compiler<'a> {
     fn compile_model_definition(&mut self, model: &ModelDefinition) -> Result<(), MaxDiagnostic> {
         match model {
             ModelDefinition::ObjectLike(object) => self.compile_object_definition(object),
-            // Ignore interfaces. They have no purpose at runtime
+            // Ignore interfaces and reprs. They have no purpose at runtime
             ModelDefinition::Interface(_) => Ok(()),
+            ModelDefinition::Repr(_) => Ok(()),
         }
     }
         
@@ -2856,6 +2912,10 @@ impl<'a> Compiler<'a> {
             None => (None, initialiser),
         };
 
+        // Emit a scope for the *parent_fields*
+        // Even if this is empty, it will be popped anyway
+        self.emit(bc::Op::EnterScope);
+
         // Note: even if there is no initialiser task, the implicit compiling is still called
         match (&object.inherits, super_call) {
             (Some(par), Some(call)) => self.compile_super_construct(par, call)?,
@@ -2889,7 +2949,6 @@ impl<'a> Compiler<'a> {
                 self.compile_declaration(&field.declaration)?;
             }
         }
-        // Error *now* when the object is indebt to the interface mafia
         
         self.emit(bc::Op::FinishConstruct);
         self.exit_compiler_scope();
@@ -3052,6 +3111,7 @@ impl<'a> Compiler<'a> {
             }
         }
 
+        // Error *now* when the object is indebt to the interface mafia
         let mut missing: Vec<MaxDiagnostic> = Vec::new();
         for contract in contracts {
             let (fields, tasks) = (&contract.field_specs, &contract.task_specs);
@@ -3204,6 +3264,7 @@ impl<'a> Compiler<'a> {
             }
             if let Some(spec_r_type) = &spec_param.type_ref {
                 // Just copy and paste of code from before...
+                // The naming here is disgusting, so you are going to have to look at the variable types to actually know...
                 let spec_type = match self.convert_type(&spec_r_type.node, spec_r_type.span) {
                     Ok(mty) => mty,
                     Err(diag) => { diags.push(diag); return; }
@@ -3211,7 +3272,7 @@ impl<'a> Compiler<'a> {
 
                 let Some(r_ty_ref) = &task_param.type_ref else {
                     diags.push(error(task_param.name.span, "invalid-task-param-spec",
-                        format!("Task param '{}' must be type '{}'", task_param.name.node, spec_type)));
+                        format!("Task param '{}' must be type '{}'", task_param.name.node, spec_r_type.node.to_max_name())));
                     return;
                 };
                 
@@ -3223,7 +3284,7 @@ impl<'a> Compiler<'a> {
                 if task_r_type != spec_type {
                     diags.push(error(r_ty_ref.span, "not-matching-param-types",
                         format!("This param's type '{}' does not match specifier type '{}'",
-                            task_r_type, spec_type)
+                            r_ty_ref.node.to_max_name(), spec_r_type.node.to_max_name())
                     ));
                 }
             } 
@@ -3416,6 +3477,13 @@ impl<'a> Compiler<'a> {
                 self.emit(bc::Op::MakeDictionary(entries.len() as u32));
             }
 
+            ExpressionKind::Tuple(items) => {
+                for item in items {
+                    self.compile_expression(item)?;
+                }
+                self.emit(bc::Op::MakeTuple(items.len() as u32));
+            }
+
             ExpressionKind::Variable(name) => self.emit(bc::Op::Load(name.clone())),
 
             ExpressionKind::Binary { left, op, right } => {
@@ -3471,9 +3539,7 @@ impl<'a> Compiler<'a> {
                 self.emit(bc::Op::Load("this".to_string()));
             },
             ExpressionKind::Super => {
-                self.check_super(expression.span)?;
-                // Same here!
-                self.emit(bc::Op::Load("super".to_string()));
+                return Err(error(expression.span, "super-as-instance", "'super' is a reference to the parent, not an instance"));
             }
 
             ExpressionKind::Lambda(lambda) => self.compile_lambda(lambda, expression.span)?,
@@ -3494,7 +3560,6 @@ impl<'a> Compiler<'a> {
             }
             ExpressionKind::Super => {
                 self.check_super(span)?;
-                // `this` members specifically
                 self.check_super_member(member,MemberKindTag::Field, span)?;
                 self.emit(bc::Op::Load(member.to_string()));
                 return Ok(());
@@ -3706,8 +3771,10 @@ impl<'a> Compiler<'a> {
     /// 
     /// Note that this first looks up the current model context object,
     /// **then** looks up the parent members from the object's parent name.
-    /// Therefore, no parent found = *error*
-    fn check_super_member(&self, member: &str, kind: MemberKindTag, span: Span) -> Result<(), MaxDiagnostic> {
+    /// Therefore, no parent found = *error*.
+    /// 
+    /// This also returns the name of the `super` parent if `Ok()`
+    fn check_super_member(&self, member: &str, kind: MemberKindTag, span: Span) -> Result<String, MaxDiagnostic> {
         let Some(this_object) = self.model_context.as_ref().and_then(
             // Get the current object
             |c| self.local_objects.get(&c.name))
@@ -3735,7 +3802,7 @@ impl<'a> Compiler<'a> {
             return Err(error(span, "wrong-member-kind", format!("'{member}' is not a {}",
                 if kind == MemberKindTag::Field { "field" } else { "task" })));
         }
-        Ok(())
+        Ok(super_object.name.clone())
     }
 
     /* #region INHERITANCE */
@@ -3809,6 +3876,29 @@ impl<'a> Compiler<'a> {
         found
     }
 
+    /// Identical to `find_object_signature()`, but returns the module the signature was found in
+    /// as well if possible. If the module is this current one, then it is returned as `None`
+    fn find_object_sig_origin(&self, search: &String) -> Option<(&ObjectLikeSignature, Option<String>)> {
+        let found = self.local_objects.get(search);
+        let mut module = None;
+        found.or_else(|| {
+            for dependency in self.dependencies {
+                if let Some(dependent) = self.compile_context.symbols.get(dependency) {
+                    if let Some(try_sig) = dependent.contents.get(search) {
+                        let SymbolInfo::ObjectLike(signature) = try_sig else {
+                            return None;
+                        };
+                        module = Some(dependency.clone());
+                        
+                        return Some(signature);
+                    }
+                }
+            }
+            None
+        });
+        found.map(|f| (f, module))
+    }
+
     /// Integrates a parent object into the child, including members.
     /// 
     /// A child with the same name as a parent member must have `override` enabled to be valid,
@@ -3846,6 +3936,8 @@ impl<'a> Compiler<'a> {
         own.members = members;
         Ok(())
     }
+
+    /* #endregion */
 
     /* #endregion */
 

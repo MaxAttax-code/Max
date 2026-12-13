@@ -225,6 +225,24 @@ impl Parser {
         self.parse_or()
     }
 
+    /// Parses specifically a *tuple* kind expression; Parenthesis that contain multiple expressions within.
+    fn parse_tuple_expression(&mut self) -> Result<Vec<Expression>, MaxDiagnostic> {
+        // The '(' should have already been consumed
+        let mut exprs: Vec<Expression> = Vec::new();
+        while !self.check(K::RightParenthesis) {
+            let current_expr = self.parse_expression()?;
+            exprs.push(current_expr);
+            
+            if self.eat(K::Semicolon) {
+                continue;
+            }
+            break;
+        }
+        self.expect::<&str>(K::RightParenthesis, None)?;
+
+        Ok(exprs)
+    }
+
     fn parse_or(&mut self) -> Result<Expression, MaxDiagnostic> {
         let mut left = self.parse_and()?;
         while self.eat(K::Or) {
@@ -370,10 +388,18 @@ impl Parser {
                 if self.is_lambda_head() {
                     return self.parse_lambda();
                 }
-                let inner = self.parse_expression()?;
+                let inner = self.parse_tuple_expression()?;
 
                 self.expect(K::RightParenthesis, Some("Expected a right parenthesis to close a left parenthesis"))?;
-                self.parse_postfix(inner)
+                // Only (...).stuff is allowed when the tuple contains one expression
+                if let Some(first) = inner.first() && inner.len() == 1 {
+                    self.parse_postfix(first.clone())
+                } else if inner.len() > 1 {
+                    Ok(Expression::new(ExpressionKind::Tuple(inner), span))
+                } else {
+                    self.diagnostics.push(span.warning("empty-parenthesis", "Empty parenthesis detected; If you wanted an empty value, use 'nil' instead"));
+                    Ok(Expression::new(ExpressionKind::Nil, span))
+                }
             }
 
             K::LeftBracket => {
@@ -596,8 +622,8 @@ impl Parser {
     // --------- TYPES ------------ //
     // ---------------------------- //
 
-    /// Parses a type from an identifier token. If it is not a valid Maxtype, it is assumed an enum type.
-    /// Ensuring that the type name exists is done later
+    /// Parses a type from an identifier token. If it is not a valid Maxtype, it is assumed a *named* type.
+    /// Ensuring that the type name exists is done later by the compiler.
     fn parse_type(&mut self) -> Result<TypeRef, MaxDiagnostic> {
         let token = self.expect::<&str>(K::Identifier, None)?;
 
@@ -622,6 +648,37 @@ impl Parser {
         let token = self.expect::<&str>(K::Identifier, None)?;
 
         let span = token.span;
+
+        if token.kind == K::LeftParenthesis {
+            let start_span = self.consume()?.span;
+
+            let mut principals: Vec<TypeRef> = Vec::new();
+            // Yes, trailing commas allowed
+            while !self.check(K::RightParenthesis) {
+                let this_type = self.parse_type()?;
+                principals.push(this_type);
+                
+                if self.eat(K::Semicolon) {
+                    continue;
+                }
+                break;
+            }
+            let end_span = self.expect::<&str>(K::RightParenthesis, None)?.span;
+            let span = start_span.to(end_span);
+
+            if principals.len() > 1 {
+                let tuple = Spanned { node: TypeRef::Tuple(principals), span };
+                return Ok(tuple);
+            } else if principals.len() <= 0 {
+                return Err(span.error("empty-span-type", "Cannot give an empty type"));
+            } else {
+                let r#type = principals.first().unwrap().clone();
+                // Note: this span skips the brackets
+                let span = Span::new(span.start_line, span.start_column + 1, span.end_line, span.end_column - 1);
+                // Otherwise, a single type in parenthesis is not a tuple
+                return Ok(Spanned { node: r#type, span });
+            }
+        }
 
         match token.value.as_str() {
             "int" => Ok(Spanned{node: TypeRef::Int, span}),
@@ -1478,6 +1535,12 @@ impl Parser {
                 Ok(ModelDefinition::Interface(interface))
             }
 
+            "repr" => {
+                let repr = self.parse_repr()?;
+
+                Ok(ModelDefinition::Repr(repr))
+            }
+
             _ => return Err(model_type.span.error("unsupported-model-type", format!("Model type '{}' is not supported yet", model_type.value)))
         }
     }
@@ -1794,6 +1857,23 @@ impl Parser {
             return_type: None,
             is_static
         })
+    }
+
+    fn parse_repr(&mut self) -> Result<ReprInformation, MaxDiagnostic> {
+        let representative = self.expect(K::Identifier, Some("Reprs require a representative name"))?;
+        let repr_name = Spanned {
+            node: representative.value,
+            span: representative.span
+        };
+
+        self.forbid(K::With, "illegal-repr-parameter", "Reprs have no parameters whatsoever")?;
+        self.expect(K::EvaluateTo, Some("Expected '=>' to evaluate repr type"))?;
+
+        let repr_type = self.parse_span_type()?;
+        // Turns out semicolons are a pretty nice syntax seperator...
+        self.eat(K::Semicolon);
+
+        Ok(ReprInformation { name: repr_name, principal_type: repr_type })
     }
 
     fn parse_enum(&mut self) -> Result<EnumDefinition, MaxDiagnostic> {
