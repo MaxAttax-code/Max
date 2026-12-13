@@ -499,6 +499,7 @@ fn type_name(t: &MaxType) -> String {
         MaxType::ListType(Some(e)) => format!("list<{}>", type_name(e)),
         MaxType::DictionaryType(Some(k), Some(v)) => format!("dictionary<{}, {}>", type_name(k), type_name(v)),
         MaxType::DictionaryType(..) => "dictionary".into(),
+        MaxType::TupleType(prs) => format!("tuple<{}>", prs.iter().map(type_name).collect::<Vec<String>>().join(", ")),
 
         // These aren't exactly true but...
         MaxType::CoroutineType => "coroutine".into(),

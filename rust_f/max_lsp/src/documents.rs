@@ -2,7 +2,7 @@ use std::{collections::HashMap, path::PathBuf, sync::{Arc, OnceLock, RwLock}, ti
 
 use max_compiler::{ast::{Declaration, ModelDefinition, Statement, StatementKind}, compiler::SymbolTable, lexer::Lexer, parser::Parser, token::{Token, TokenKind as K}};
 
-use crate::completion::scope::{EnumMembs, Interfaces, Modules, ObjectLikes, Pos, Scope, ScopeLocals, symbols_at};
+use crate::completion::scope::{EnumMembs, Interfaces, Modules, ObjectLikes, Pos, Reprs, Scope, ScopeLocals, symbols_at};
 
 /// Builds the [`DocAnalysis`] for a document, using a [`Lexer`] to provide the statements to collect.
 ///
@@ -45,6 +45,8 @@ pub fn analyse(text: &str) -> DocAnalysis {
                     }
                     ModelDefinition::Interface(interf) =>
                         { Arc::make_mut(&mut doc.interfaces).insert(interf.name.node.clone(), interf.clone()); }
+                    ModelDefinition::Repr(repr) =>
+                        { Arc::make_mut(&mut doc.reprs).insert(repr.name.node.clone(), repr.clone()); }
                 }
             }
             StatementKind::Using(u) => { doc.using.push(u.module.clone()); }
@@ -66,6 +68,7 @@ pub fn scope_at(doc_analysis: &DocAnalysis, modules: Modules, cursor: Pos) -> Sc
         objects: Arc::clone(&doc_analysis.objects),
         structs: Arc::clone(&doc_analysis.structs),
         interfaces: Arc::clone(&doc_analysis.interfaces),
+        reprs: Arc::clone(&doc_analysis.reprs),
         modules,
     };
     scope
@@ -88,6 +91,7 @@ pub struct DocAnalysis {
     pub objects: ObjectLikes,
     pub structs: ObjectLikes,
     pub interfaces: Interfaces,
+    pub reprs: Reprs,
     /// Module names we are using
     pub using: Vec<String>,
     /// Holds the token index of the `decl` start, and keeps a value

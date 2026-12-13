@@ -22,7 +22,7 @@
 
 use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::{Arc, LazyLock}};
 
-use max_compiler::ast::{EnumMember, InterfaceDefinition, ObjectLikeDefinition};
+use max_compiler::ast::{EnumMember, InterfaceDefinition, ObjectLikeDefinition, ReprInformation};
 use max_runtime::natives::NativeRegistry;
 use tower_lsp::lsp_types::{CompletionItem, CompletionItemKind, Documentation, MarkupContent, Position};
 use crate::{completion::{context::{Context, ValueTarget, complete_member, context, line_prefix}, scope::{MemberTy, Scope, Symbol}}, documents::{Document, ModuleCache, scope_at}};
@@ -359,18 +359,19 @@ enum ScopeItemKind {
     Enum(Vec<EnumMember>),
     Object(ObjectLikeDefinition),
     Struct(ObjectLikeDefinition),
-    Interface(InterfaceDefinition)
+    Interface(InterfaceDefinition),
+    Repr(ReprInformation)
 }
 
 fn named_scope_items(scope: &Scope) -> Completables {
-    let (enums, objects, structs, interfaces)
-    : (Completables, Completables, Completables, Completables) = (
+    let items: &[Completables; 5] = &[
         construct_scope_items(scope, "enum"),
         construct_scope_items(scope, "object"),
         construct_scope_items(scope, "struct"),
-        construct_scope_items(scope, "interface")
-    );
-    let merged: Completables = [enums, objects, structs, interfaces].concat();
+        construct_scope_items(scope, "interface"),
+        construct_scope_items(scope, "repr")
+    ];
+    let merged: Completables = items.concat();
     merged
 }
 
@@ -391,6 +392,10 @@ fn construct_scope_items(scope: &Scope, kind: &str) -> Completables {
         "interface" => scope.interfaces.iter().map(
             |(interf_name, interf_def)|
             documented_completion_item(interf_name, "", named_scope_item_docs(ScopeItemKind::Interface(interf_def.clone()), None), CompletionItemKind::INTERFACE)
+        ).collect(),
+        "repr" => scope.reprs.iter().map(
+            |(repr_name, repr_info)|
+            documented_completion_item(repr_name, "", named_scope_item_docs(ScopeItemKind::Repr(repr_info.clone()), None), CompletionItemKind::INTERFACE)
         ).collect(),
 
         _ => Vec::new()
@@ -476,6 +481,13 @@ fn named_scope_item_docs(item_kind: ScopeItemKind, extra: Option<String>) -> imp
 
             let strung: String = format!("```max\nmodel interface {interf_name} => members\n{}\n{}\nconclude\n```", field_contracts.join("\n"), task_contracts.join("\n"));
             strung
+        }
+
+        ScopeItemKind::Repr(repr) => {
+            // Wowie so simplee
+            let principal_type = &repr.principal_type.node;
+            let formatted = format!("```max\nmodel repr {} => {};\n```", repr.name.node, principal_type.to_max_name());
+            formatted
         }
     }
 }

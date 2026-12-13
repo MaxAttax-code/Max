@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use max_compiler::compiler::SymbolTable;
 use max_compiler::parser::Parser;
-use max_compiler::ast::{Declaration, EnumMember, Expression, ExpressionKind, InterfaceDefinition, ModifierSet, ObjectLikeDefinition, TypeRef};
+use max_compiler::ast::{Declaration, EnumMember, Expression, ExpressionKind, InterfaceDefinition, ModifierSet, ObjectLikeDefinition, ReprInformation, TypeRef};
 use max_compiler::token::{Token, TokenKind as K};
 
 use crate::documents::DocAnalysis;
@@ -242,6 +242,8 @@ pub type EnumMembs = Arc<HashMap<String, Vec<EnumMember>>>;
 pub type ObjectLikes = Arc<HashMap<String, ObjectLikeDefinition>>;
 /// A map of interface names and their contract definitions
 pub type Interfaces = Arc<HashMap<String, InterfaceDefinition>>;
+/// A map of repr names and their underlying principal type
+pub type Reprs = Arc<HashMap<String, ReprInformation>>;
 /// A map of module names and their corresponding `SymbolTable`s
 pub type Modules = HashMap<String, Arc<SymbolTable>>;
 
@@ -266,6 +268,7 @@ pub struct Scope {
     /// The structs are seperated from objects to make finding specifics easier
     pub structs: ObjectLikes,
     pub interfaces: Interfaces,
+    pub reprs: Reprs,
     pub modules: Modules
 }
 
@@ -280,6 +283,7 @@ pub fn ty_from_ref(t: &TypeRef, locals: ScopeLocals) -> MemberTy {
         TypeRef::Coroutine => MemberTy::Key("CoroutineType"),
         TypeRef::List(_) => MemberTy::Key("ListType"),
         TypeRef::Dictionary(..) => MemberTy::Key("DictionaryType"),
+        TypeRef::Tuple(_) => MemberTy::Key("TupleType"),
         TypeRef::Named(name) => if locals.0.contains_key(name) {
             MemberTy::Enum(name.clone())
         } else if locals.1.contains_key(name) { 
@@ -309,6 +313,7 @@ fn infer(expr: &Expression, known: &[Symbol], locals: ScopeLocals) -> MemberTy {
         ExpressionKind::Boolean(_) => MemberTy::Key("BooleanType"),
         ExpressionKind::List(_) => MemberTy::Key("ListType"),
         ExpressionKind::Dictionary(_) => MemberTy::Key("DictionaryType"),
+        ExpressionKind::Tuple(_) => MemberTy::Key("TupleType"),
 
         // `declare b = a` takes a's type, as simple as pi!
         ExpressionKind::Variable(name) => {
